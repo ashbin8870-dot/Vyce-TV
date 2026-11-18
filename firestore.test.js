@@ -139,13 +139,43 @@ test("Watchlist, WatchProgress, and Sources subcollections enforce owner-only ac
     })
   );
 
-  // Sources create & update
+  // Sources create & update (including Stremio addon, torrent, and HTML stream types)
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("sources").doc("src_1").set({
       name: "Open Science IPTV",
       sourceType: "M3U_URL",
       url: "https://iptv-org.github.io/iptv/categories/science.m3u",
       channelCount: 24,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("sources").doc("src_stremio").set({
+      name: "Cinemeta",
+      sourceType: "STREMIO_ADDON",
+      url: "https://v3-cinemeta.strem.io/manifest.json",
+      channelCount: 2,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("sources").doc("src_html").set({
+      name: "Web Embed",
+      sourceType: "HTML_STREAM",
+      url: "https://example.com/embed.html",
+      channelCount: 1,
+      createdAt: past,
+      updatedAt: past,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("sources").doc("src_bad").set({
+      name: "Invalid",
+      sourceType: "UNKNOWN_TYPE",
+      url: "https://example.com",
+      channelCount: 1,
       createdAt: past,
       updatedAt: past,
     })

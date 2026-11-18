@@ -23,19 +23,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -63,11 +70,13 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.model.MediaCategory
-import com.example.data.model.MediaItemUi
 import com.example.data.model.MediaSourceConfig
 import com.example.data.model.SourceType
 import com.example.data.model.UiState
 import com.example.data.model.WatchlistItem
+import com.example.data.remote.CuratedCatalog
+import com.example.data.remote.StremioManifest
+import com.example.ui.theme.AmberCoral
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.LiveCrimson
 import com.example.ui.theme.ObsidianBg
@@ -75,8 +84,15 @@ import com.example.ui.theme.ObsidianCardBorder
 import com.example.ui.theme.ObsidianElevated
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.WarmAmber
 import com.example.ui.tv.rememberIsTvDevice
 import com.example.ui.tv.tvFocusRing
+
+private enum class LibrarySourceMode(val label: String, val type: SourceType) {
+    DIRECT("Direct Stream", SourceType.DIRECT_STREAM),
+    TORRENT("Torrent / Magnet", SourceType.TORRENT_SOURCE),
+    HTML("HTML5 / Embed", SourceType.HTML_STREAM)
+}
 
 @Composable
 fun LibraryScreen(
@@ -85,20 +101,32 @@ fun LibraryScreen(
     userPhotoUrl: String?,
     watchlistState: UiState<List<WatchlistItem>>,
     sourcesState: UiState<List<MediaSourceConfig>>,
+    stremioAddons: List<StremioManifest>,
+    isInstallingAddon: Boolean,
+    torrentServerUrl: String,
     onPlayLocalVideo: (Uri) -> Unit,
+    onPlayTorrentBytes: (title: String, bytes: ByteArray) -> Unit,
     onPlayWatchlistItem: (WatchlistItem) -> Unit,
     onRemoveWatchlistItem: (WatchlistItem) -> Unit,
-    onAddDirectStream: (name: String, url: String) -> Unit,
-    onDeleteSource: (String) -> Unit,
+    onInstallStremioAddon: (manifestUrl: String) -> Unit,
+    onSaveSource: (name: String, type: SourceType, url: String) -> Unit,
+    onDeleteSource: (MediaSourceConfig) -> Unit,
     onPlayDirectUrl: (title: String, url: String) -> Unit,
+    onPlayTorrentUrl: (title: String, url: String) -> Unit,
+    onPlayHtmlStream: (title: String, htmlOrUrl: String) -> Unit,
+    onUpdateTorrentServerUrl: (String) -> Unit,
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val isTv = rememberIsTvDevice()
     val horizontalInset = if (isTv) 32.dp else 16.dp
+
     var streamName by remember { mutableStateOf("") }
     var streamUrl by remember { mutableStateOf("") }
+    var selectedMode by remember { mutableStateOf(LibrarySourceMode.DIRECT) }
+    var addonUrlInput by remember { mutableStateOf("") }
+    var torrentServerDraft by remember(torrentServerUrl) { mutableStateOf(torrentServerUrl) }
 
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -113,6 +141,21 @@ fun LibraryScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             onPlayLocalVideo(uri)
+        }
+    }
+
+    val torrentFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val bytes = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+            if (bytes != null && bytes.isNotEmpty()) {
+                onPlayTorrentBytes(uri.lastPathSegment ?: "Local Torrent", bytes)
+            } else {
+                Toast.makeText(context, "Unable to read .torrent file", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -223,7 +266,112 @@ fun LibraryScreen(
             }
         }
 
-        // Quick Add Direct Stream / Personal Server URL
+        // Stremio Addons Manager
+        item {
+            Surface(
+                color = ObsidianSurface,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, ObsidianCardBorder, RoundedCornerShape(18.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Extension, contentDescription = null, tint = ElectricCyan)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Stremio Addons (${stremioAddons.size} active)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Text(
+                        text = "Install any Stremio addon by manifest URL (https://.../manifest.json or stremio://...)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(CuratedCatalog.presetStremioAddons) { (label, url) ->
+                            OutlinedButton(
+                                onClick = { onInstallStremioAddon(url) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.tvFocusRing(RoundedCornerShape(10.dp))
+                            ) {
+                                Text(label, color = ElectricCyan, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = addonUrlInput,
+                            onValueChange = { addonUrlInput = it },
+                            placeholder = { Text("https://addon.example/manifest.json") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = ElectricCyan,
+                                unfocusedBorderColor = ObsidianCardBorder
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("stremio_addon_url_input")
+                        )
+                        Button(
+                            onClick = {
+                                onInstallStremioAddon(addonUrlInput)
+                                addonUrlInput = ""
+                            },
+                            enabled = !isInstallingAddon && addonUrlInput.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = ObsidianBg),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .height(54.dp)
+                                .tvFocusRing(RoundedCornerShape(12.dp))
+                                .testTag("install_stremio_addon_button")
+                        ) {
+                            if (isInstallingAddon) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), color = ObsidianBg, strokeWidth = 2.dp)
+                            } else {
+                                Text("Install", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    stremioAddons.forEach { addon ->
+                        Surface(
+                            color = ObsidianElevated,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, ObsidianCardBorder, RoundedCornerShape(10.dp))
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = "${addon.name} v${addon.version}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Resources: ${addon.resources.joinToString { it.name }} • Catalogs: ${addon.catalogs.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ElectricCyan
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Quick Add Direct Stream / Torrent / HTML Stream
         item {
             Surface(
                 color = ObsidianSurface,
@@ -237,15 +385,47 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Add Personal Stream or Media Server",
+                        text = "Play or Save Stream, Torrent, or HTML",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(LibrarySourceMode.entries) { mode ->
+                            val selected = selectedMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { selectedMode = mode },
+                                label = { Text(mode.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ElectricCyan,
+                                    selectedLabelColor = ObsidianBg,
+                                    containerColor = ObsidianElevated,
+                                    labelColor = TextSecondary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = ObsidianCardBorder
+                                ),
+                                modifier = Modifier.tvFocusRing(RoundedCornerShape(10.dp))
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
                         value = streamName,
                         onValueChange = { streamName = it },
-                        label = { Text("Label") },
-                        placeholder = { Text("e.g. Home Jellyfin Movie") },
+                        label = { Text("Title / Label") },
+                        placeholder = {
+                            Text(
+                                when (selectedMode) {
+                                    LibrarySourceMode.DIRECT -> "e.g. Home Jellyfin Movie"
+                                    LibrarySourceMode.TORRENT -> "e.g. Open Source Linux ISO / Film"
+                                    LibrarySourceMode.HTML -> "e.g. Web Embed Player"
+                                }
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -254,23 +434,99 @@ fun LibraryScreen(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     )
+
                     OutlinedTextField(
                         value = streamUrl,
                         onValueChange = { streamUrl = it },
-                        label = { Text("Stream URL (HTTPS / HTTP / HLS)") },
-                        placeholder = { Text("https://.../stream.m3u8") },
-                        singleLine = true,
+                        label = {
+                            Text(
+                                when (selectedMode) {
+                                    LibrarySourceMode.DIRECT -> "Stream URL (MP4 / M3U8)"
+                                    LibrarySourceMode.TORRENT -> "Magnet URI or .torrent URL"
+                                    LibrarySourceMode.HTML -> "Web Page URL or HTML5 / <iframe> code"
+                                }
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                when (selectedMode) {
+                                    LibrarySourceMode.DIRECT -> "https://.../stream.m3u8"
+                                    LibrarySourceMode.TORRENT -> "magnet:?xt=urn:btih:... or https://.../file.torrent"
+                                    LibrarySourceMode.HTML -> "https://... or <video src='...' controls></video>"
+                                }
+                            )
+                        },
+                        singleLine = selectedMode != LibrarySourceMode.HTML,
+                        maxLines = if (selectedMode == LibrarySourceMode.HTML) 4 else 1,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = ElectricCyan,
                             unfocusedBorderColor = ObsidianCardBorder
                         ),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("library_source_url_input")
                     )
+
+                    if (selectedMode == LibrarySourceMode.TORRENT) {
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    torrentFilePicker.launch(arrayOf("application/x-bittorrent", "*/*"))
+                                } catch (_: ActivityNotFoundException) {
+                                    Toast.makeText(
+                                        context,
+                                        "No file picker on this TV. Paste a magnet:? or .torrent URL above.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .tvFocusRing(RoundedCornerShape(12.dp))
+                                .testTag("pick_torrent_file_button")
+                        ) {
+                            Icon(Icons.Default.FileOpen, contentDescription = null, tint = AmberCoral)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Pick Local .torrent File", color = Color.White)
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = torrentServerDraft,
+                                onValueChange = { torrentServerDraft = it },
+                                label = { Text("Optional TorrServer / Stremio Server URL") },
+                                placeholder = { Text("http://192.168.1.50:8090") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = { onUpdateTorrentServerUrl(torrentServerDraft) },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(52.dp)
+                                    .tvFocusRing(RoundedCornerShape(12.dp))
+                            ) {
+                                Text("Apply", color = ElectricCyan)
+                            }
+                        }
+                    }
+
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(
                             onClick = {
-                                onAddDirectStream(streamName.ifBlank { "Custom Stream" }, streamUrl)
+                                val fallbackTitle = when (selectedMode) {
+                                    LibrarySourceMode.DIRECT -> "Custom Stream"
+                                    LibrarySourceMode.TORRENT -> "Saved Torrent"
+                                    LibrarySourceMode.HTML -> "Saved HTML Stream"
+                                }
+                                onSaveSource(streamName.ifBlank { fallbackTitle }, selectedMode.type, streamUrl)
                                 streamName = ""
                                 streamUrl = ""
                             },
@@ -284,7 +540,13 @@ fun LibraryScreen(
                             Text("Save Source", color = ElectricCyan)
                         }
                         Button(
-                            onClick = { onPlayDirectUrl(streamName.ifBlank { "Direct Stream" }, streamUrl) },
+                            onClick = {
+                                when (selectedMode) {
+                                    LibrarySourceMode.DIRECT -> onPlayDirectUrl(streamName.ifBlank { "Direct Stream" }, streamUrl)
+                                    LibrarySourceMode.TORRENT -> onPlayTorrentUrl(streamName.ifBlank { "Torrent Stream" }, streamUrl)
+                                    LibrarySourceMode.HTML -> onPlayHtmlStream(streamName.ifBlank { "HTML5 Stream" }, streamUrl)
+                                }
+                            },
                             enabled = streamUrl.isNotBlank(),
                             colors = ButtonDefaults.buttonColors(containerColor = ElectricCyan, contentColor = ObsidianBg),
                             shape = RoundedCornerShape(12.dp),
@@ -292,8 +554,14 @@ fun LibraryScreen(
                                 .weight(1f)
                                 .height(48.dp)
                                 .tvFocusRing(RoundedCornerShape(12.dp))
+                                .testTag("library_play_source_button")
                         ) {
-                            Text("Play URL", fontWeight = FontWeight.Bold)
+                            val actionText = when (selectedMode) {
+                                LibrarySourceMode.DIRECT -> "Play URL"
+                                LibrarySourceMode.TORRENT -> "Stream Torrent"
+                                LibrarySourceMode.HTML -> "Open HTML5"
+                            }
+                            Text(actionText, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -417,7 +685,7 @@ fun LibraryScreen(
         // Saved Sources Section
         item {
             Text(
-                text = "Saved Stream Sources",
+                text = "Saved Stream Sources & Addons",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onBackground
             )
@@ -432,13 +700,25 @@ fun LibraryScreen(
                 if (sourcesState.data.isEmpty()) {
                     item {
                         Text(
-                            text = "No custom M3U playlists or personal streams saved yet.",
+                            text = "No custom M3U playlists, Stremio addons, torrents, or HTML streams saved yet.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
                     }
                 } else {
                     items(sourcesState.data, key = { it.id }) { src ->
+                        val type = SourceType.fromRaw(src.sourceType)
+                        val leadingIcon = when (type) {
+                            SourceType.STREMIO_ADDON -> Icons.Default.Extension
+                            SourceType.TORRENT_SOURCE -> Icons.Default.CloudDownload
+                            SourceType.HTML_STREAM -> Icons.Default.Language
+                            else -> Icons.Default.Link
+                        }
+                        val iconTint = when (type) {
+                            SourceType.TORRENT_SOURCE -> AmberCoral
+                            SourceType.HTML_STREAM -> WarmAmber
+                            else -> ElectricCyan
+                        }
                         Surface(
                             color = ObsidianSurface,
                             shape = RoundedCornerShape(14.dp),
@@ -450,26 +730,37 @@ fun LibraryScreen(
                                 modifier = Modifier.padding(12.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.Link, contentDescription = null, tint = ElectricCyan)
+                                Icon(leadingIcon, contentDescription = null, tint = iconTint)
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(src.name, style = MaterialTheme.typography.titleSmall, color = Color.White)
                                     Text(
-                                        text = "${SourceType.fromRaw(src.sourceType).label} • ${src.channelCount} channels",
+                                        text = "${type.label} • ${src.url.take(48)}",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = TextSecondary
+                                        color = TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                if (src.sourceType == SourceType.DIRECT_STREAM.name) {
+                                if (type == SourceType.DIRECT_STREAM ||
+                                    type == SourceType.TORRENT_SOURCE ||
+                                    type == SourceType.HTML_STREAM
+                                ) {
                                     IconButton(
-                                        onClick = { onPlayDirectUrl(src.name, src.url) },
+                                        onClick = {
+                                            when (type) {
+                                                SourceType.TORRENT_SOURCE -> onPlayTorrentUrl(src.name, src.url)
+                                                SourceType.HTML_STREAM -> onPlayHtmlStream(src.name, src.url)
+                                                else -> onPlayDirectUrl(src.name, src.url)
+                                            }
+                                        },
                                         modifier = Modifier.tvFocusRing(CircleShape)
                                     ) {
                                         Icon(Icons.Default.PlayArrow, contentDescription = "Play", tint = ElectricCyan)
                                     }
                                 }
                                 IconButton(
-                                    onClick = { onDeleteSource(src.id) },
+                                    onClick = { onDeleteSource(src) },
                                     modifier = Modifier.tvFocusRing(CircleShape)
                                 ) {
                                     Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = TextSecondary)

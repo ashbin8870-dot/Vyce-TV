@@ -15,12 +15,12 @@
     },
     "WatchlistItem": {
       "title": "WatchlistItem",
-      "description": "Saved movie, anime, live channel, or audiobook in a user's watchlist.",
+      "description": "Saved movie, series, live channel, torrent, or HTML stream in a user's watchlist.",
       "type": "object",
       "properties": {
         "mediaId": { "type": "string", "description": "Unique media identifier" },
         "title": { "type": "string", "description": "Media title" },
-        "category": { "type": "string", "enum": ["MOVIE", "ANIME", "LIVE_TV", "AUDIOBOOK", "CUSTOM"] },
+        "category": { "type": "string", "enum": ["MOVIE", "SERIES", "LIVE_TV", "TORRENT", "HTML_STREAM", "CUSTOM"] },
         "posterUrl": { "type": "string", "description": "Artwork URL" },
         "streamUrl": { "type": "string", "description": "Playable stream URL if available" },
         "subtitle": { "type": "string", "description": "Secondary descriptor or metadata" },
@@ -36,7 +36,7 @@
       "properties": {
         "mediaId": { "type": "string", "description": "Unique media identifier" },
         "title": { "type": "string", "description": "Media title" },
-        "category": { "type": "string", "enum": ["MOVIE", "ANIME", "LIVE_TV", "AUDIOBOOK", "CUSTOM"] },
+        "category": { "type": "string", "enum": ["MOVIE", "SERIES", "LIVE_TV", "TORRENT", "HTML_STREAM", "CUSTOM"] },
         "posterUrl": { "type": "string", "description": "Artwork URL" },
         "streamUrl": { "type": "string", "description": "Playable stream URL" },
         "positionMs": { "type": "integer", "description": "Playback position in milliseconds" },
@@ -48,13 +48,13 @@
     },
     "MediaSourceConfig": {
       "title": "MediaSourceConfig",
-      "description": "User-imported M3U playlist, direct stream, or personal media server source.",
+      "description": "User-imported M3U playlist, Stremio addon, torrent/magnet, HTML stream, or direct stream source.",
       "type": "object",
       "properties": {
         "name": { "type": "string", "description": "Source display name" },
-        "sourceType": { "type": "string", "enum": ["M3U_URL", "DIRECT_STREAM", "MEDIA_SERVER"] },
-        "url": { "type": "string", "description": "Playlist or stream URL" },
-        "channelCount": { "type": "integer", "description": "Number of parsed channels" },
+        "sourceType": { "type": "string", "enum": ["M3U_URL", "DIRECT_STREAM", "MEDIA_SERVER", "STREMIO_ADDON", "TORRENT_SOURCE", "HTML_STREAM"] },
+        "url": { "type": "string", "description": "Playlist, addon manifest, magnet, HTML, or stream URL" },
+        "channelCount": { "type": "integer", "description": "Number of parsed channels or items" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
       },

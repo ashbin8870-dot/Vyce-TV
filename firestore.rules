@@ -26,7 +26,7 @@ service cloud.firestore {
     }
 
     function isValidCategory(cat) {
-      return cat in ['MOVIE', 'ANIME', 'LIVE_TV', 'AUDIOBOOK', 'CUSTOM'];
+      return cat in ['MOVIE', 'SERIES', 'LIVE_TV', 'TORRENT', 'HTML_STREAM', 'CUSTOM'];
     }
 
     function isValidUserProfile(data) {
@@ -62,7 +62,7 @@ service cloud.firestore {
 
     function isValidMediaSource(data) {
       return data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
-             data.sourceType in ['M3U_URL', 'DIRECT_STREAM', 'MEDIA_SERVER'] &&
+             data.sourceType in ['M3U_URL', 'DIRECT_STREAM', 'MEDIA_SERVER', 'STREMIO_ADDON', 'TORRENT_SOURCE', 'HTML_STREAM'] &&
              data.url is string && data.url.size() >= 1 && data.url.size() <= 1000 &&
              data.channelCount is int && data.channelCount >= 0 && data.channelCount <= 50000 &&
              isValidTimestamp(data.createdAt) &&

@@ -10,7 +10,10 @@ import com.google.firebase.firestore.ServerTimestamp
 enum class SourceType(val label: String) {
     M3U_URL("M3U Playlist"),
     DIRECT_STREAM("Direct Stream"),
-    MEDIA_SERVER("Media Server");
+    MEDIA_SERVER("Media Server"),
+    STREMIO_ADDON("Stremio Addon"),
+    TORRENT_SOURCE("Torrent / Magnet"),
+    HTML_STREAM("HTML Stream");
 
     companion object {
         fun fromRaw(raw: String?): SourceType =

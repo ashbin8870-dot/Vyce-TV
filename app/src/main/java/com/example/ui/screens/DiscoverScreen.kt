@@ -26,10 +26,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -61,11 +62,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.model.MediaCategory
 import com.example.data.model.MediaItemUi
+import com.example.data.model.StreamKind
 import com.example.data.model.UiState
 import com.example.data.model.WatchProgress
 import com.example.data.model.WatchlistItem
@@ -85,8 +88,9 @@ import com.example.ui.tv.tvFocusableCard
 @Composable
 fun DiscoverScreen(
     openCinema: List<MediaItemUi>,
-    animeState: UiState<List<MediaItemUi>>,
-    audiobooksState: UiState<List<MediaItemUi>>,
+    openTorrents: List<MediaItemUi>,
+    openHtmlStreams: List<MediaItemUi>,
+    stremioCatalogState: UiState<List<MediaItemUi>>,
     watchProgressState: UiState<List<WatchProgress>>,
     watchlistState: UiState<List<WatchlistItem>>,
     searchQuery: String,
@@ -111,6 +115,12 @@ fun DiscoverScreen(
             it.title.contains(searchQuery, ignoreCase = true) ||
                 it.genres.any { g -> g.contains(searchQuery, ignoreCase = true) }
         }
+    }
+    val filteredTorrents = if (searchQuery.isBlank()) openTorrents else {
+        openTorrents.filter { it.title.contains(searchQuery, ignoreCase = true) }
+    }
+    val filteredHtml = if (searchQuery.isBlank()) openHtmlStreams else {
+        openHtmlStreams.filter { it.title.contains(searchQuery, ignoreCase = true) }
     }
 
     LazyColumn(
@@ -148,7 +158,7 @@ fun DiscoverScreen(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = "Open Cinema • Anime • Audiobooks",
+                                text = "Cinema • Stremio Addons • Torrents • HTML5",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ElectricCyan
                             )
@@ -175,7 +185,7 @@ fun DiscoverScreen(
                     value = searchQuery,
                     onValueChange = onSearchQueryChange,
                     placeholder = {
-                        Text("Search movies, AniList anime, LibriVox books…", color = TextSecondary)
+                        Text("Search cinema, Stremio catalogs, torrents…", color = TextSecondary)
                     },
                     leadingIcon = {
                         Icon(Icons.Default.Search, contentDescription = null, tint = ElectricCyan)
@@ -213,9 +223,10 @@ fun DiscoverScreen(
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val chips = listOf(
                         null to "All",
-                        MediaCategory.MOVIE to "Open Cinema",
-                        MediaCategory.ANIME to "Anime",
-                        MediaCategory.AUDIOBOOK to "Audiobooks"
+                        MediaCategory.MOVIE to "Cinema",
+                        MediaCategory.SERIES to "Series",
+                        MediaCategory.TORRENT to "Torrents",
+                        MediaCategory.HTML_STREAM to "HTML Streams"
                     )
                     items(chips) { (cat, label) ->
                         val selected = selectedCategory == cat
@@ -343,27 +354,36 @@ fun DiscoverScreen(
             }
         }
 
-        // Trending Anime Shelf (Live AniList)
-        if (selectedCategory == null || selectedCategory == MediaCategory.ANIME) {
+        // Stremio Addons Catalog Shelf (Movies & Series)
+        if (selectedCategory == null || selectedCategory == MediaCategory.MOVIE || selectedCategory == MediaCategory.SERIES) {
             item {
                 Column {
-                    SectionHeader(title = "Trending Anime", badge = "ANILIST LIVE", horizontalInset = horizontalInset)
+                    SectionHeader(
+                        title = if (selectedCategory == MediaCategory.SERIES) "Stremio Series" else "Stremio Addon Catalogs",
+                        badge = "STREMIO SDK",
+                        horizontalInset = horizontalInset
+                    )
                     Spacer(modifier = Modifier.height(10.dp))
-                    when (animeState) {
+                    when (stremioCatalogState) {
                         is UiState.Loading -> LoadingShelfPlaceholder()
-                        is UiState.Error -> ErrorShelfNotice(animeState.message, horizontalInset, onRefreshCatalog)
+                        is UiState.Error -> ErrorShelfNotice(stremioCatalogState.message, horizontalInset, onRefreshCatalog)
                         is UiState.Success -> {
-                            if (animeState.data.isEmpty()) {
-                                EmptySectionNotice("No anime titles found", horizontalInset)
+                            val filteredStremio = if (selectedCategory == null) {
+                                stremioCatalogState.data
+                            } else {
+                                stremioCatalogState.data.filter { it.category == selectedCategory }
+                            }
+                            if (filteredStremio.isEmpty()) {
+                                EmptySectionNotice("No Stremio catalog items found for this filter", horizontalInset)
                             } else {
                                 LazyRow(
                                     contentPadding = PaddingValues(horizontal = horizontalInset),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    items(animeState.data, key = { it.id }) { anime ->
+                                    items(filteredStremio, key = { it.id }) { meta ->
                                         PosterMediaCard(
-                                            item = anime,
-                                            onClick = { onOpenDetail(anime) }
+                                            item = meta,
+                                            onClick = { onOpenDetail(meta) }
                                         )
                                     }
                                 }
@@ -374,30 +394,49 @@ fun DiscoverScreen(
             }
         }
 
-        // Public Audiobooks Shelf (Live LibriVox)
-        if (selectedCategory == null || selectedCategory == MediaCategory.AUDIOBOOK) {
+        // Torrent Streams Shelf
+        if (selectedCategory == null || selectedCategory == MediaCategory.TORRENT) {
             item {
                 Column {
-                    SectionHeader(title = "Public Audiobooks", badge = "LIBRIVOX", horizontalInset = horizontalInset)
+                    SectionHeader(title = "Torrent Streams", badge = "MAGNET / P2P", horizontalInset = horizontalInset)
                     Spacer(modifier = Modifier.height(10.dp))
-                    when (audiobooksState) {
-                        is UiState.Loading -> LoadingShelfPlaceholder()
-                        is UiState.Error -> ErrorShelfNotice(audiobooksState.message, horizontalInset, onRefreshCatalog)
-                        is UiState.Success -> {
-                            if (audiobooksState.data.isEmpty()) {
-                                EmptySectionNotice("No audiobooks found", horizontalInset)
-                            } else {
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = horizontalInset),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    items(audiobooksState.data, key = { it.id }) { book ->
-                                        AudiobookCard(
-                                            item = book,
-                                            onClick = { onOpenDetail(book) }
-                                        )
-                                    }
-                                }
+                    if (filteredTorrents.isEmpty()) {
+                        EmptySectionNotice("No torrent streams match \"$searchQuery\"", horizontalInset)
+                    } else {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = horizontalInset),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(filteredTorrents, key = { it.id }) { item ->
+                                PosterMediaCard(
+                                    item = item,
+                                    onClick = { onOpenDetail(item) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // HTML Streams Shelf
+        if (selectedCategory == null || selectedCategory == MediaCategory.HTML_STREAM) {
+            item {
+                Column {
+                    SectionHeader(title = "HTML5 Web Streams", badge = "EMBED / WEB", horizontalInset = horizontalInset)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    if (filteredHtml.isEmpty()) {
+                        EmptySectionNotice("No HTML streams match \"$searchQuery\"", horizontalInset)
+                    } else {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = horizontalInset),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(filteredHtml, key = { it.id }) { item ->
+                                PosterMediaCard(
+                                    item = item,
+                                    onClick = { onOpenDetail(item) }
+                                )
                             }
                         }
                     }
@@ -631,9 +670,19 @@ private fun PosterMediaCard(
                     }
                 }
             }
-            if (item.streamUrl.isNotBlank()) {
+            if (item.streamUrl.isNotBlank() || item.infoHash.isNotBlank()) {
+                val badgeColor = when (item.streamKind) {
+                    StreamKind.TORRENT -> AmberCoral
+                    StreamKind.HTML_PAGE -> WarmAmber
+                    StreamKind.DIRECT_VIDEO -> ElectricCyan
+                }
+                val badgeIcon = when (item.streamKind) {
+                    StreamKind.TORRENT -> Icons.Default.CloudDownload
+                    StreamKind.HTML_PAGE -> Icons.Default.Language
+                    StreamKind.DIRECT_VIDEO -> Icons.Default.PlayArrow
+                }
                 Surface(
-                    color = ElectricCyan,
+                    color = badgeColor,
                     shape = CircleShape,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -641,7 +690,7 @@ private fun PosterMediaCard(
                         .size(30.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = ObsidianBg, modifier = Modifier.size(18.dp))
+                        Icon(badgeIcon, contentDescription = null, tint = ObsidianBg, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -665,75 +714,10 @@ private fun PosterMediaCard(
 }
 
 @Composable
-private fun AudiobookCard(
-    item: MediaItemUi,
-    onClick: () -> Unit
-) {
-    Surface(
-        color = ObsidianSurface,
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier
-            .width(172.dp)
-            .tvFocusableCard(
-                shape = RoundedCornerShape(16.dp),
-                onClick = onClick
-            )
-    ) {
-        Column(modifier = Modifier.padding(12.dp)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(132.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(ObsidianElevated),
-                contentAlignment = Alignment.Center
-            ) {
-                if (item.posterUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = item.posterUrl,
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Default.AutoStories,
-                        contentDescription = null,
-                        tint = AmberCoral,
-                        modifier = Modifier.size(40.dp)
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(
-                text = item.title,
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = item.subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = item.durationLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = AmberCoral
-            )
-        }
-    }
-}
-
-@Composable
 private fun SectionHeader(
     title: String,
     badge: String,
-    horizontalInset: androidx.compose.ui.unit.Dp = 16.dp
+    horizontalInset: Dp = 16.dp
 ) {
     Row(
         modifier = Modifier
@@ -777,7 +761,7 @@ private fun LoadingShelfPlaceholder() {
 @Composable
 private fun ErrorShelfNotice(
     message: String,
-    horizontalInset: androidx.compose.ui.unit.Dp,
+    horizontalInset: Dp,
     onRetry: () -> Unit
 ) {
     Surface(
@@ -812,7 +796,7 @@ private fun ErrorShelfNotice(
 @Composable
 private fun EmptySectionNotice(
     text: String,
-    horizontalInset: androidx.compose.ui.unit.Dp
+    horizontalInset: Dp
 ) {
     Text(
         text = text,

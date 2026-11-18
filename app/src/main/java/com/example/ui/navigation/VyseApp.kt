@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Groups
@@ -58,7 +59,7 @@ import com.example.data.firebase.authStateFlow
 import com.example.data.firebase.signOutUser
 import com.example.data.model.MediaCategory
 import com.example.data.model.MediaItemUi
-import com.example.data.model.SourceType
+import com.example.data.model.StreamKind
 import com.example.data.model.UiState
 import com.example.ui.player.PlayerScreen
 import com.example.ui.screens.AuthScreen
@@ -67,7 +68,6 @@ import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.LiveTvScreen
 import com.example.ui.screens.MediaDetailSheet
 import com.example.ui.screens.WatchPartyScreen
-import androidx.compose.foundation.shape.RoundedCornerShape
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianSurface
@@ -142,8 +142,11 @@ private fun AuthenticatedVyseApp(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val animeState by viewModel.animeState.collectAsStateWithLifecycle()
-    val audiobooksState by viewModel.audiobooksState.collectAsStateWithLifecycle()
+    val stremioAddons by viewModel.stremioAddons.collectAsStateWithLifecycle()
+    val stremioCatalogState by viewModel.stremioCatalogState.collectAsStateWithLifecycle()
+    val detailStreamsState by viewModel.detailStreamsState.collectAsStateWithLifecycle()
+    val torrentStatus by viewModel.torrentStatus.collectAsStateWithLifecycle()
+    val torrentServerUrl by viewModel.torrentServerUrl.collectAsStateWithLifecycle()
     val liveChannels by viewModel.liveChannels.collectAsStateWithLifecycle()
     val watchlistState by viewModel.watchlistState.collectAsStateWithLifecycle()
     val watchProgressState by viewModel.watchProgressState.collectAsStateWithLifecycle()
@@ -158,6 +161,7 @@ private fun AuthenticatedVyseApp(
     val playbackRequest by viewModel.playbackRequest.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val isImportingM3u by viewModel.isImportingM3u.collectAsStateWithLifecycle()
+    val isInstallingAddon by viewModel.isInstallingAddon.collectAsStateWithLifecycle()
 
     LaunchedEffect(statusMessage) {
         val msg = statusMessage
@@ -286,8 +290,9 @@ private fun AuthenticatedVyseApp(
                         composable<DiscoverRoute> {
                             DiscoverScreen(
                                 openCinema = viewModel.openCinema,
-                                animeState = animeState,
-                                audiobooksState = audiobooksState,
+                                openTorrents = viewModel.openTorrents,
+                                openHtmlStreams = viewModel.openHtmlStreams,
+                                stremioCatalogState = stremioCatalogState,
                                 watchProgressState = watchProgressState,
                                 watchlistState = watchlistState,
                                 searchQuery = searchQuery,
@@ -336,11 +341,22 @@ private fun AuthenticatedVyseApp(
                                 userPhotoUrl = userPhotoUrl,
                                 watchlistState = watchlistState,
                                 sourcesState = sourcesState,
+                                stremioAddons = stremioAddons,
+                                isInstallingAddon = isInstallingAddon,
+                                torrentServerUrl = torrentServerUrl,
                                 onPlayLocalVideo = { uri ->
                                     viewModel.playDirectUrl("Local Device Video", uri.toString(), isLive = false)
                                 },
+                                onPlayTorrentBytes = { title, bytes ->
+                                    viewModel.playTorrentSource(title, "local://torrent", torrentBytes = bytes)
+                                },
                                 onPlayWatchlistItem = { saved ->
                                     val cat = MediaCategory.fromRaw(saved.category)
+                                    val kind = when {
+                                        cat == MediaCategory.TORRENT || saved.streamUrl.startsWith("magnet:", true) -> StreamKind.TORRENT
+                                        cat == MediaCategory.HTML_STREAM -> StreamKind.HTML_PAGE
+                                        else -> StreamKind.DIRECT_VIDEO
+                                    }
                                     viewModel.openDetail(
                                         MediaItemUi(
                                             id = saved.mediaId,
@@ -349,7 +365,8 @@ private fun AuthenticatedVyseApp(
                                             description = saved.subtitle.ifBlank { "Saved in your VyseTV Watchlist." },
                                             category = cat,
                                             posterUrl = saved.posterUrl,
-                                            streamUrl = saved.streamUrl
+                                            streamUrl = saved.streamUrl,
+                                            streamKind = kind
                                         )
                                     )
                                 },
@@ -367,13 +384,23 @@ private fun AuthenticatedVyseApp(
                                         currentlySaved = true
                                     )
                                 },
-                                onAddDirectStream = { name, url ->
-                                    viewModel.addCustomSource(name, SourceType.DIRECT_STREAM, url)
+                                onInstallStremioAddon = viewModel::installStremioAddon,
+                                onSaveSource = { name, type, url ->
+                                    viewModel.addCustomSource(name, type, url)
                                 },
-                                onDeleteSource = viewModel::deleteSource,
+                                onDeleteSource = { src ->
+                                    viewModel.deleteSource(src.id, src.url, src.sourceType)
+                                },
                                 onPlayDirectUrl = { title, url ->
                                     viewModel.playDirectUrl(title, url)
                                 },
+                                onPlayTorrentUrl = { title, url ->
+                                    viewModel.playTorrentSource(title, url)
+                                },
+                                onPlayHtmlStream = { title, htmlOrUrl ->
+                                    viewModel.playHtmlStream(title, htmlOrUrl)
+                                },
+                                onUpdateTorrentServerUrl = viewModel::updateTorrentServerUrl,
                                 onSignOut = {
                                     signOutUser(credentialManager, scope)
                                 }
@@ -394,10 +421,12 @@ private fun AuthenticatedVyseApp(
 
             MediaDetailSheet(
                 item = detailItem,
+                streamsState = detailStreamsState,
                 isSavedInWatchlist = isSaved,
                 resumePositionMs = resumeMs,
                 onDismiss = viewModel::closeDetail,
                 onPlay = { pos -> viewModel.playMedia(detailItem, pos) },
+                onSelectStreamOption = { option -> viewModel.playStreamOption(detailItem, option) },
                 onToggleWatchlist = { viewModel.toggleWatchlist(detailItem, isSaved) },
                 onHostParty = {
                     viewModel.closeDetail()
@@ -407,13 +436,14 @@ private fun AuthenticatedVyseApp(
             )
         }
 
-        // Fullscreen Media3 Player Overlay
+        // Fullscreen Media3 / HTML5 Player Overlay
         val activePlayback = playbackRequest
         if (activePlayback != null) {
             PlayerScreen(
                 request = activePlayback,
+                torrentStatus = torrentStatus,
                 onClose = viewModel::closePlayer,
-                onSwitchChapter = viewModel::switchChapter,
+                onSwitchHtmlToNative = viewModel::switchHtmlToNativeMedia3,
                 onHostWatchParty = { req ->
                     viewModel.closePlayer()
                     viewModel.createWatchParty(req.title, req.streamUrl, req.posterUrl)

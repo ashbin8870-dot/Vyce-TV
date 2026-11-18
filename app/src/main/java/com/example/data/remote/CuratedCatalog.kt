@@ -3,6 +3,7 @@ package com.example.data.remote
 import com.example.data.model.M3uChannel
 import com.example.data.model.MediaCategory
 import com.example.data.model.MediaItemUi
+import com.example.data.model.StreamKind
 
 object CuratedCatalog {
 
@@ -99,6 +100,91 @@ object CuratedCatalog {
         )
     )
 
+    val openTorrentStreams: List<MediaItemUi> = listOf(
+        MediaItemUi(
+            id = "torrent_sintel_cc",
+            title = "Sintel (Open BitTorrent Swarm)",
+            subtitle = "Magnet + WebSeed • CC-BY",
+            description = "Stream Sintel directly via VyseTV's sequential BitTorrent & HTTP WebSeed proxy without waiting for full download.",
+            category = MediaCategory.TORRENT,
+            posterUrl = "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg",
+            bannerUrl = "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg",
+            streamUrl = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2FSintel%2FSintel.mp4",
+            streamKind = StreamKind.TORRENT,
+            year = "2010",
+            rating = "8.4",
+            durationLabel = "15m • P2P",
+            genres = listOf("Torrent", "Fantasy", "WebSeed"),
+            sourceLabel = "BitTorrent Stream",
+            infoHash = "08ada5a7a6183aae1e09d831df6748d566095a10"
+        ),
+        MediaItemUi(
+            id = "torrent_big_buck_bunny_cc",
+            title = "Big Buck Bunny (Torrent Stream)",
+            subtitle = "Magnet + WebSeed • CC-BY",
+            description = "Creative Commons open-source BitTorrent demonstration stream with instant HTTP byte-range seeking.",
+            category = MediaCategory.TORRENT,
+            posterUrl = "https://peach.blender.org/wp-content/uploads/title_anouncement.jpg",
+            bannerUrl = "https://peach.blender.org/wp-content/uploads/title_anouncement.jpg",
+            streamUrl = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&ws=https%3A%2F%2Fcommondatastorage.googleapis.com%2Fgtv-videos-bucket%2Fsample%2FBigBuckBunny.mp4",
+            streamKind = StreamKind.TORRENT,
+            year = "2008",
+            rating = "7.9",
+            durationLabel = "10m • P2P",
+            genres = listOf("Torrent", "Comedy", "WebSeed"),
+            sourceLabel = "BitTorrent Stream",
+            infoHash = "dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c"
+        )
+    )
+
+    val openHtmlStreams: List<MediaItemUi> = listOf(
+        MediaItemUi(
+            id = "html_blender_tears",
+            title = "Tears of Steel (HTML5 Embed)",
+            subtitle = "Interactive HTML5 WebView Player",
+            description = "Watch inside VyseTV's hardware-accelerated HTML5 player with automatic video stream detection and one-tap Media3 handoff.",
+            category = MediaCategory.HTML_STREAM,
+            posterUrl = "https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg",
+            bannerUrl = "https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg",
+            streamUrl = """
+                <!DOCTYPE html>
+                <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+                <style>body{margin:0;background:#090B18;display:flex;align-items:center;justify-content:center;height:100vh;}
+                video{width:100%;height:100%;max-height:100vh;background:#000;}</style></head>
+                <body><video controls autoplay playsinline poster="https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg">
+                <source src="https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4" type="video/mp4"/>
+                </video></body></html>
+            """.trimIndent(),
+            streamKind = StreamKind.HTML_PAGE,
+            year = "2012",
+            rating = "8.1",
+            durationLabel = "HTML5",
+            genres = listOf("HTML5", "WebView", "Embed"),
+            sourceLabel = "HTML5 Player"
+        ),
+        MediaItemUi(
+            id = "html_w3c_showcase",
+            title = "W3C HTML5 Video Sandbox",
+            subtitle = "Public Web Page Stream",
+            description = "Loads a live remote HTML5 video page directly inside the WebView stream player with automatic stream extraction.",
+            category = MediaCategory.HTML_STREAM,
+            posterUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ForBiggerBlazes.jpg",
+            bannerUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ForBiggerBlazes.jpg",
+            streamUrl = "https://www.w3.org/2010/05/video/mediaevents.html",
+            streamKind = StreamKind.HTML_PAGE,
+            year = "HTML5",
+            rating = "W3C",
+            durationLabel = "Web Page",
+            genres = listOf("HTML", "Remote Page"),
+            sourceLabel = "Web HTML Stream"
+        )
+    )
+
+    val presetStremioAddons: List<Pair<String, String>> = listOf(
+        "Cinemeta (Official Catalog)" to "https://v3-cinemeta.strem.io/manifest.json",
+        "Public Domain Movies" to "https://v3-cinemeta.strem.io/manifest.json"
+    ).distinctBy { it.second }
+
     val builtInLiveChannels: List<M3uChannel> = listOf(
         M3uChannel(
             id = "live_mux_4k",
@@ -153,7 +239,7 @@ object CuratedCatalog {
     val presetM3uPlaylists: List<Pair<String, String>> = listOf(
         "IPTV-Org Science" to "https://iptv-org.github.io/iptv/categories/science.m3u",
         "IPTV-Org Documentary" to "https://iptv-org.github.io/iptv/categories/documentary.m3u",
-        "IPTV-Org Animation" to "https://iptv-org.github.io/iptv/categories/animation.m3u",
+        "IPTV-Org Movies" to "https://iptv-org.github.io/iptv/categories/movies.m3u",
         "IPTV-Org Music" to "https://iptv-org.github.io/iptv/categories/music.m3u"
     )
 }

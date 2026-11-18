@@ -163,7 +163,7 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "All-in-one cinema, anime discovery, live IPTV channels, audiobooks & synced watch parties.",
+                text = "All-in-one cinema, Stremio addons, torrent & HTML5 streams, live IPTV & watch parties.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = TextSecondary,
                 textAlign = TextAlign.Center

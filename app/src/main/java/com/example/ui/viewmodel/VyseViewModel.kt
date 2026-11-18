@@ -4,7 +4,6 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.firebase.VyseRepository
-import com.example.data.model.AudioChapter
 import com.example.data.model.M3uChannel
 import com.example.data.model.MediaCategory
 import com.example.data.model.MediaItemUi
@@ -12,14 +11,19 @@ import com.example.data.model.MediaSourceConfig
 import com.example.data.model.PartyMessage
 import com.example.data.model.PlaybackState
 import com.example.data.model.SourceType
+import com.example.data.model.StreamKind
+import com.example.data.model.StreamOption
 import com.example.data.model.UiState
 import com.example.data.model.WatchParty
 import com.example.data.model.WatchProgress
 import com.example.data.model.WatchlistItem
-import com.example.data.remote.AniListService
 import com.example.data.remote.CuratedCatalog
-import com.example.data.remote.LibriVoxService
 import com.example.data.remote.M3uParser
+import com.example.data.remote.MagnetParser
+import com.example.data.remote.StremioManifest
+import com.example.data.remote.StremioService
+import com.example.data.remote.TorrentSessionStatus
+import com.example.data.remote.TorrentStreamEngine
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -42,10 +46,9 @@ data class PlaybackRequest(
     val streamUrl: String,
     val posterUrl: String,
     val category: MediaCategory,
+    val streamKind: StreamKind = StreamKind.DIRECT_VIDEO,
     val isLive: Boolean = false,
     val initialPositionMs: Long = 0L,
-    val chapters: List<AudioChapter> = emptyList(),
-    val activeChapterIndex: Int = 0,
     val partyId: String? = null
 )
 
@@ -53,23 +56,34 @@ data class PlaybackRequest(
 class VyseViewModel(
     private val repository: VyseRepository,
     val currentUserId: String,
-    private val aniListService: AniListService = AniListService(),
-    private val libriVoxService: LibriVoxService = LibriVoxService(),
+    private val stremioService: StremioService = StremioService(),
+    private val torrentEngine: TorrentStreamEngine = TorrentStreamEngine(),
     private val m3uParser: M3uParser = M3uParser()
 ) : ViewModel() {
 
     private companion object {
         const val TAG = "VyseVM"
         const val STOP_TIMEOUT_MS = 5000L
+        const val DEFAULT_CINEMETA_URL = "https://v3-cinemeta.strem.io/manifest.json"
     }
 
     val openCinema: List<MediaItemUi> = CuratedCatalog.openCinemaFilms
+    val openTorrents: List<MediaItemUi> = CuratedCatalog.openTorrentStreams
+    val openHtmlStreams: List<MediaItemUi> = CuratedCatalog.openHtmlStreams
 
-    private val _animeState = MutableStateFlow<UiState<List<MediaItemUi>>>(UiState.Loading)
-    val animeState: StateFlow<UiState<List<MediaItemUi>>> = _animeState.asStateFlow()
+    private val _stremioAddons = MutableStateFlow<List<StremioManifest>>(emptyList())
+    val stremioAddons: StateFlow<List<StremioManifest>> = _stremioAddons.asStateFlow()
 
-    private val _audiobooksState = MutableStateFlow<UiState<List<MediaItemUi>>>(UiState.Loading)
-    val audiobooksState: StateFlow<UiState<List<MediaItemUi>>> = _audiobooksState.asStateFlow()
+    private val _stremioCatalogState = MutableStateFlow<UiState<List<MediaItemUi>>>(UiState.Loading)
+    val stremioCatalogState: StateFlow<UiState<List<MediaItemUi>>> = _stremioCatalogState.asStateFlow()
+
+    private val _detailStreamsState = MutableStateFlow<UiState<List<StreamOption>>>(UiState.Success(emptyList()))
+    val detailStreamsState: StateFlow<UiState<List<StreamOption>>> = _detailStreamsState.asStateFlow()
+
+    val torrentStatus: StateFlow<TorrentSessionStatus> = torrentEngine.status
+
+    private val _torrentServerUrl = MutableStateFlow("")
+    val torrentServerUrl: StateFlow<String> = _torrentServerUrl.asStateFlow()
 
     private val _liveChannels = MutableStateFlow(CuratedCatalog.builtInLiveChannels)
     val liveChannels: StateFlow<List<M3uChannel>> = _liveChannels.asStateFlow()
@@ -91,6 +105,9 @@ class VyseViewModel(
 
     private val _isImportingM3u = MutableStateFlow(false)
     val isImportingM3u: StateFlow<Boolean> = _isImportingM3u.asStateFlow()
+
+    private val _isInstallingAddon = MutableStateFlow(false)
+    val isInstallingAddon: StateFlow<Boolean> = _isInstallingAddon.asStateFlow()
 
     private val _activePartyId = MutableStateFlow<String?>(null)
     val activePartyId: StateFlow<String?> = _activePartyId.asStateFlow()
@@ -128,11 +145,59 @@ class VyseViewModel(
             else repository.observePartyMessages(id, currentUserId).toUiStateFlow("Chat sync error")
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), UiState.Success(emptyList()))
 
+    private val syncedAddonUrls = mutableSetOf<String>()
+
     init {
         viewModelScope.launch {
             repository.ensureUserProfile()
         }
-        refreshRemoteCatalog()
+        viewModelScope.launch {
+            loadDefaultAndSavedAddons()
+        }
+        viewModelScope.launch {
+            sourcesState.collect { state ->
+                if (state is UiState.Success) {
+                    val addonUrls = state.data
+                        .filter { it.sourceType == SourceType.STREMIO_ADDON.name }
+                        .map { it.url }
+                    val newUrls = addonUrls.filter { it !in syncedAddonUrls }
+                    if (newUrls.isNotEmpty()) {
+                        syncedAddonUrls.addAll(newUrls)
+                        newUrls.forEach { url ->
+                            stremioService.fetchManifest(url).onSuccess { manifest ->
+                                addManifestIfAbsent(manifest)
+                            }
+                        }
+                        refreshRemoteCatalog()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        torrentEngine.stopSession()
+    }
+
+    private suspend fun loadDefaultAndSavedAddons() {
+        _stremioCatalogState.value = UiState.Loading
+        syncedAddonUrls.add(DEFAULT_CINEMETA_URL)
+        stremioService.fetchManifest(DEFAULT_CINEMETA_URL)
+            .onSuccess { manifest ->
+                addManifestIfAbsent(manifest)
+                refreshRemoteCatalog()
+            }
+            .onFailure { err ->
+                _stremioCatalogState.value = UiState.Error(err.message ?: "Unable to load Stremio catalog")
+            }
+    }
+
+    private fun addManifestIfAbsent(manifest: StremioManifest) {
+        val existing = _stremioAddons.value
+        if (existing.none { it.manifestUrl == manifest.manifestUrl || it.id == manifest.id }) {
+            _stremioAddons.value = existing + manifest
+        }
     }
 
     private fun <T> Flow<T>.toUiStateFlow(fallbackMessage: String): StateFlow<UiState<T>> =
@@ -157,16 +222,87 @@ class VyseViewModel(
 
     fun refreshRemoteCatalog(query: String = _searchQuery.value) {
         viewModelScope.launch {
-            _animeState.value = UiState.Loading
-            aniListService.fetchTrendingAnime(query)
-                .onSuccess { _animeState.value = UiState.Success(it) }
-                .onFailure { _animeState.value = UiState.Error(it.message ?: "Unable to reach AniList") }
+            val addons = _stremioAddons.value
+            if (addons.isEmpty()) {
+                loadDefaultAndSavedAddons()
+                return@launch
+            }
+            _stremioCatalogState.value = UiState.Loading
+            val aggregated = mutableListOf<MediaItemUi>()
+            var lastError: String? = null
+
+            for (addon in addons) {
+                val catalogsToQuery = addon.catalogs.take(2)
+                for (catalog in catalogsToQuery) {
+                    if (query.isNotBlank() && !catalog.supportsSearch) continue
+                    stremioService.fetchCatalog(addon, catalog, query)
+                        .onSuccess { items -> aggregated.addAll(items) }
+                        .onFailure { err -> lastError = err.message }
+                }
+            }
+
+            if (aggregated.isEmpty() && query.isNotBlank()) {
+                // Fallback local filter if addon catalog doesn't declare search extra
+                for (addon in addons) {
+                    val firstCat = addon.catalogs.firstOrNull() ?: continue
+                    stremioService.fetchCatalog(addon, firstCat, "")
+                        .onSuccess { items ->
+                            aggregated.addAll(
+                                items.filter {
+                                    it.title.contains(query, ignoreCase = true) ||
+                                        it.genres.any { g -> g.contains(query, ignoreCase = true) }
+                                }
+                            )
+                        }
+                }
+            }
+
+            if (aggregated.isNotEmpty()) {
+                _stremioCatalogState.value = UiState.Success(aggregated.distinctBy { it.id }.take(40))
+            } else if (lastError != null) {
+                _stremioCatalogState.value = UiState.Error(lastError!!)
+            } else {
+                _stremioCatalogState.value = UiState.Success(emptyList())
+            }
+        }
+    }
+
+    fun installStremioAddon(rawUrl: String) {
+        val cleanUrl = rawUrl.trim()
+        if (cleanUrl.isBlank()) {
+            _statusMessage.value = "Enter a Stremio addon manifest URL"
+            return
         }
         viewModelScope.launch {
-            _audiobooksState.value = UiState.Loading
-            libriVoxService.fetchPublicAudiobooks(query)
-                .onSuccess { _audiobooksState.value = UiState.Success(it) }
-                .onFailure { _audiobooksState.value = UiState.Error(it.message ?: "Unable to reach LibriVox") }
+            _isInstallingAddon.value = true
+            stremioService.fetchManifest(cleanUrl)
+                .onSuccess { manifest ->
+                    addManifestIfAbsent(manifest)
+                    syncedAddonUrls.add(manifest.manifestUrl)
+                    repository.addSource(
+                        name = manifest.name,
+                        sourceType = SourceType.STREMIO_ADDON,
+                        url = manifest.manifestUrl,
+                        channelCount = manifest.catalogs.size
+                    )
+                    _statusMessage.value = "Installed Stremio addon '${manifest.name}'"
+                    refreshRemoteCatalog()
+                }
+                .onFailure { err ->
+                    _statusMessage.value = err.message ?: "Could not load Stremio manifest.json"
+                }
+            _isInstallingAddon.value = false
+        }
+    }
+
+    fun updateTorrentServerUrl(url: String) {
+        val clean = url.trim()
+        _torrentServerUrl.value = clean
+        torrentEngine.configureExternalServerUrl(clean)
+        _statusMessage.value = if (clean.isBlank()) {
+            "Using built-in BitTorrent streaming engine"
+        } else {
+            "Configured external torrent server: $clean"
         }
     }
 
@@ -184,6 +320,41 @@ class VyseViewModel(
 
     fun openDetail(item: MediaItemUi) {
         _selectedDetail.value = item
+        resolveStreamsForItem(item)
+    }
+
+    private fun resolveStreamsForItem(item: MediaItemUi) {
+        viewModelScope.launch {
+            val baseOptions = buildList {
+                if (item.streamUrl.isNotBlank()) {
+                    add(
+                        StreamOption(
+                            id = "${item.id}_primary",
+                            title = item.sourceLabel.ifBlank { "Primary Stream" },
+                            description = item.subtitle.ifBlank { item.durationLabel },
+                            kind = item.streamKind,
+                            url = item.streamUrl,
+                            infoHash = item.infoHash,
+                            fileIdx = item.fileIdx,
+                            trackers = item.trackers,
+                            addonName = item.sourceLabel.ifBlank { "VyseTV" }
+                        )
+                    )
+                }
+                addAll(item.streams)
+            }
+
+            if (item.imdbId.isBlank() && _stremioAddons.value.none { it.supportsResource("stream") }) {
+                _detailStreamsState.value = UiState.Success(baseOptions)
+                return@launch
+            }
+
+            _detailStreamsState.value = UiState.Loading
+            val addonStreams = runCatching {
+                stremioService.fetchStreamsForMedia(_stremioAddons.value, item)
+            }.getOrDefault(emptyList())
+            _detailStreamsState.value = UiState.Success((baseOptions + addonStreams).distinctBy { it.id })
+        }
     }
 
     fun closeDetail() {
@@ -206,34 +377,180 @@ class VyseViewModel(
         }
     }
 
-    fun playMedia(item: MediaItemUi, startPositionMs: Long = 0L, chapterIndex: Int = 0) {
-        val targetStream = if (item.chapters.isNotEmpty()) {
-            item.chapters.getOrNull(chapterIndex)?.streamUrl ?: item.streamUrl
-        } else {
-            item.streamUrl
+    fun playMedia(item: MediaItemUi, startPositionMs: Long = 0L) {
+        val kind = when {
+            item.streamKind == StreamKind.TORRENT ||
+                item.streamUrl.startsWith("magnet:", ignoreCase = true) ||
+                item.streamUrl.endsWith(".torrent", ignoreCase = true) -> StreamKind.TORRENT
+            item.streamKind == StreamKind.HTML_PAGE ||
+                item.category == MediaCategory.HTML_STREAM -> StreamKind.HTML_PAGE
+            else -> StreamKind.DIRECT_VIDEO
         }
-        if (targetStream.isBlank()) {
-            _statusMessage.value = "Metadata only — no direct stream URL for this title"
+
+        when (kind) {
+            StreamKind.TORRENT -> {
+                val target = item.streamUrl.ifBlank {
+                    if (item.infoHash.isNotBlank()) MagnetParser.buildMagnetUri(item.infoHash, item.title, item.trackers) else ""
+                }
+                if (target.isBlank()) {
+                    _statusMessage.value = "No magnet or torrent source available"
+                    return
+                }
+                playTorrentSource(
+                    title = item.title,
+                    magnetOrUrl = target,
+                    posterUrl = item.posterUrl,
+                    preferredFileIdx = item.fileIdx,
+                    extraTrackers = item.trackers
+                )
+            }
+            StreamKind.HTML_PAGE -> {
+                if (item.streamUrl.isBlank()) {
+                    _statusMessage.value = "No HTML page or embed code provided"
+                    return
+                }
+                _selectedDetail.value = null
+                _playbackRequest.value = PlaybackRequest(
+                    mediaId = item.id,
+                    title = item.title,
+                    subtitle = item.subtitle.ifBlank { "HTML5 Stream" },
+                    streamUrl = item.streamUrl,
+                    posterUrl = item.posterUrl,
+                    category = MediaCategory.HTML_STREAM,
+                    streamKind = StreamKind.HTML_PAGE,
+                    isLive = false
+                )
+            }
+            StreamKind.DIRECT_VIDEO -> {
+                val targetStream = item.streamUrl
+                if (targetStream.isBlank()) {
+                    _statusMessage.value = "Select a Stremio stream or install a Stremio stream addon in Library"
+                    return
+                }
+                _selectedDetail.value = null
+                _playbackRequest.value = PlaybackRequest(
+                    mediaId = item.id,
+                    title = item.title,
+                    subtitle = item.subtitle,
+                    streamUrl = targetStream,
+                    posterUrl = item.posterUrl,
+                    category = item.category,
+                    streamKind = StreamKind.DIRECT_VIDEO,
+                    isLive = item.isLive,
+                    initialPositionMs = startPositionMs
+                )
+            }
+        }
+    }
+
+    fun playStreamOption(item: MediaItemUi, option: StreamOption) {
+        when (option.kind) {
+            StreamKind.TORRENT -> {
+                val target = option.url.ifBlank {
+                    MagnetParser.buildMagnetUri(option.infoHash, item.title, option.trackers)
+                }
+                playTorrentSource(
+                    title = item.title,
+                    magnetOrUrl = target,
+                    posterUrl = item.posterUrl,
+                    preferredFileIdx = option.fileIdx,
+                    extraTrackers = option.trackers
+                )
+            }
+            StreamKind.HTML_PAGE -> {
+                _selectedDetail.value = null
+                _playbackRequest.value = PlaybackRequest(
+                    mediaId = item.id,
+                    title = item.title,
+                    subtitle = option.addonName.ifBlank { "HTML Stream" },
+                    streamUrl = option.url,
+                    posterUrl = item.posterUrl,
+                    category = MediaCategory.HTML_STREAM,
+                    streamKind = StreamKind.HTML_PAGE
+                )
+            }
+            StreamKind.DIRECT_VIDEO -> {
+                _selectedDetail.value = null
+                _playbackRequest.value = PlaybackRequest(
+                    mediaId = item.id,
+                    title = item.title,
+                    subtitle = "${option.addonName} • ${option.title}",
+                    streamUrl = option.url,
+                    posterUrl = item.posterUrl,
+                    category = item.category,
+                    streamKind = StreamKind.DIRECT_VIDEO
+                )
+            }
+        }
+    }
+
+    fun playTorrentSource(
+        title: String,
+        magnetOrUrl: String,
+        posterUrl: String = "",
+        torrentBytes: ByteArray? = null,
+        preferredFileIdx: Int? = null,
+        extraTrackers: List<String> = emptyList()
+    ) {
+        viewModelScope.launch {
+            _selectedDetail.value = null
+            _statusMessage.value = "Starting torrent stream for ${title.ifBlank { "Torrent" }}…"
+            torrentEngine.startSession(
+                title = title,
+                sourceUrlOrMagnet = magnetOrUrl,
+                torrentFileBytes = torrentBytes,
+                preferredFileIdx = preferredFileIdx,
+                extraTrackers = extraTrackers
+            ).onSuccess { localStreamUrl ->
+                _playbackRequest.value = PlaybackRequest(
+                    mediaId = "torrent_${magnetOrUrl.hashCode().toUInt()}",
+                    title = title.ifBlank { "Torrent Stream" },
+                    subtitle = "BitTorrent Streaming",
+                    streamUrl = localStreamUrl,
+                    posterUrl = posterUrl,
+                    category = MediaCategory.TORRENT,
+                    streamKind = StreamKind.TORRENT,
+                    isLive = false
+                )
+            }.onFailure { err ->
+                _statusMessage.value = err.message ?: "Unable to start torrent stream"
+            }
+        }
+    }
+
+    fun playHtmlStream(title: String, htmlOrUrl: String) {
+        val clean = htmlOrUrl.trim()
+        if (clean.isBlank()) {
+            _statusMessage.value = "Enter a valid HTML page URL or embed snippet"
             return
         }
         _selectedDetail.value = null
         _playbackRequest.value = PlaybackRequest(
-            mediaId = item.id,
-            title = item.title,
-            subtitle = if (item.chapters.isNotEmpty()) {
-                item.chapters.getOrNull(chapterIndex)?.title ?: item.subtitle
-            } else item.subtitle,
-            streamUrl = targetStream,
-            posterUrl = item.posterUrl,
-            category = item.category,
-            isLive = item.isLive,
-            initialPositionMs = startPositionMs,
-            chapters = item.chapters,
-            activeChapterIndex = chapterIndex
+            mediaId = "html_${clean.hashCode().toUInt()}",
+            title = title.ifBlank { "HTML5 Web Stream" },
+            subtitle = "WebView HTML5 Player",
+            streamUrl = clean,
+            posterUrl = "",
+            category = MediaCategory.HTML_STREAM,
+            streamKind = StreamKind.HTML_PAGE
+        )
+    }
+
+    fun switchHtmlToNativeMedia3(title: String, extractedVideoUrl: String) {
+        val current = _playbackRequest.value
+        _playbackRequest.value = PlaybackRequest(
+            mediaId = current?.mediaId ?: "extracted_${extractedVideoUrl.hashCode().toUInt()}",
+            title = title.ifBlank { "Extracted HTML Stream" },
+            subtitle = "Extracted from HTML5 • Media3",
+            streamUrl = extractedVideoUrl,
+            posterUrl = current?.posterUrl.orEmpty(),
+            category = MediaCategory.HTML_STREAM,
+            streamKind = StreamKind.DIRECT_VIDEO
         )
     }
 
     fun playChannel(channel: M3uChannel) {
+        torrentEngine.stopSession()
         _playbackRequest.value = PlaybackRequest(
             mediaId = channel.id,
             title = channel.name,
@@ -241,6 +558,7 @@ class VyseViewModel(
             streamUrl = channel.streamUrl,
             posterUrl = channel.logoUrl,
             category = MediaCategory.LIVE_TV,
+            streamKind = StreamKind.DIRECT_VIDEO,
             isLive = true
         )
     }
@@ -251,35 +569,37 @@ class VyseViewModel(
             _statusMessage.value = "Enter a valid stream URL"
             return
         }
-        _playbackRequest.value = PlaybackRequest(
-            mediaId = "custom_${cleanUrl.hashCode().toUInt()}",
-            title = title.ifBlank { "Custom Stream" },
-            subtitle = "Direct Stream",
-            streamUrl = cleanUrl,
-            posterUrl = "",
-            category = MediaCategory.CUSTOM,
-            isLive = isLive
-        )
-    }
-
-    fun switchChapter(index: Int) {
-        val current = _playbackRequest.value ?: return
-        val chapter = current.chapters.getOrNull(index) ?: return
-        _playbackRequest.value = current.copy(
-            streamUrl = chapter.streamUrl,
-            subtitle = chapter.title,
-            initialPositionMs = 0L,
-            activeChapterIndex = index
-        )
+        when {
+            cleanUrl.startsWith("magnet:?", ignoreCase = true) || cleanUrl.endsWith(".torrent", ignoreCase = true) -> {
+                playTorrentSource(title.ifBlank { "Torrent Stream" }, cleanUrl)
+            }
+            cleanUrl.startsWith("<") -> {
+                playHtmlStream(title.ifBlank { "HTML5 Embed" }, cleanUrl)
+            }
+            else -> {
+                torrentEngine.stopSession()
+                _playbackRequest.value = PlaybackRequest(
+                    mediaId = "custom_${cleanUrl.hashCode().toUInt()}",
+                    title = title.ifBlank { "Custom Stream" },
+                    subtitle = "Direct Stream",
+                    streamUrl = cleanUrl,
+                    posterUrl = "",
+                    category = MediaCategory.CUSTOM,
+                    streamKind = StreamKind.DIRECT_VIDEO,
+                    isLive = isLive
+                )
+            }
+        }
     }
 
     fun closePlayer() {
+        torrentEngine.stopSession()
         _playbackRequest.value = null
     }
 
     fun savePlaybackProgress(positionMs: Long, durationMs: Long) {
         val req = _playbackRequest.value ?: return
-        if (req.isLive || req.mediaId.isBlank() || durationMs <= 0L) return
+        if (req.isLive || req.streamKind == StreamKind.HTML_PAGE || req.mediaId.isBlank() || durationMs <= 0L) return
         viewModelScope.launch {
             repository.saveWatchProgress(
                 mediaId = req.mediaId,
@@ -333,6 +653,10 @@ class VyseViewModel(
     }
 
     fun addCustomSource(name: String, type: SourceType, url: String) {
+        if (type == SourceType.STREMIO_ADDON) {
+            installStremioAddon(url)
+            return
+        }
         viewModelScope.launch {
             repository.addSource(name, type, url, 1)
                 .onSuccess {
@@ -354,9 +678,16 @@ class VyseViewModel(
         }
     }
 
-    fun deleteSource(sourceId: String) {
+    fun deleteSource(sourceId: String, sourceUrl: String = "", sourceType: String = "") {
         viewModelScope.launch {
             repository.deleteSource(sourceId)
+                .onSuccess {
+                    if (sourceType == SourceType.STREMIO_ADDON.name) {
+                        _stremioAddons.value = _stremioAddons.value.filterNot { it.manifestUrl == sourceUrl }
+                        syncedAddonUrls.remove(sourceUrl)
+                        refreshRemoteCatalog()
+                    }
+                }
                 .onFailure { err -> _statusMessage.value = err.message ?: "Failed to remove source" }
         }
     }
