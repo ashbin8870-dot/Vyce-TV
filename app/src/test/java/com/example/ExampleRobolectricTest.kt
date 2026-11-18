@@ -16,6 +16,18 @@ class ExampleRobolectricTest {
   fun `read string from context`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val appName = context.getString(R.string.app_name)
-    assertEquals("My Application", appName)
+    assertEquals("VyseTV", appName)
+  }
+
+  @Test
+  fun `app declares android tv leanback launcher compatibility`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val pm = context.packageManager
+    val leanbackIntent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+      addCategory(android.content.Intent.CATEGORY_LEANBACK_LAUNCHER)
+      `package` = context.packageName
+    }
+    val matches = pm.queryIntentActivities(leanbackIntent, 0)
+    org.junit.Assert.assertTrue("Expected LEANBACK_LAUNCHER activity", matches.isNotEmpty())
   }
 }
