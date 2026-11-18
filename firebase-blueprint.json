@@ -1,0 +1,123 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated VyseTV user profile metadata.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID" },
+        "displayName": { "type": "string", "description": "User display name" },
+        "photoUrl": { "type": "string", "description": "Optional profile avatar URL" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "WatchlistItem": {
+      "title": "WatchlistItem",
+      "description": "Saved movie, anime, live channel, or audiobook in a user's watchlist.",
+      "type": "object",
+      "properties": {
+        "mediaId": { "type": "string", "description": "Unique media identifier" },
+        "title": { "type": "string", "description": "Media title" },
+        "category": { "type": "string", "enum": ["MOVIE", "ANIME", "LIVE_TV", "AUDIOBOOK", "CUSTOM"] },
+        "posterUrl": { "type": "string", "description": "Artwork URL" },
+        "streamUrl": { "type": "string", "description": "Playable stream URL if available" },
+        "subtitle": { "type": "string", "description": "Secondary descriptor or metadata" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["mediaId", "title", "category", "posterUrl", "streamUrl", "subtitle", "createdAt", "updatedAt"]
+    },
+    "WatchProgress": {
+      "title": "WatchProgress",
+      "description": "Playback position and duration for Continue Watching resume.",
+      "type": "object",
+      "properties": {
+        "mediaId": { "type": "string", "description": "Unique media identifier" },
+        "title": { "type": "string", "description": "Media title" },
+        "category": { "type": "string", "enum": ["MOVIE", "ANIME", "LIVE_TV", "AUDIOBOOK", "CUSTOM"] },
+        "posterUrl": { "type": "string", "description": "Artwork URL" },
+        "streamUrl": { "type": "string", "description": "Playable stream URL" },
+        "positionMs": { "type": "integer", "description": "Playback position in milliseconds" },
+        "durationMs": { "type": "integer", "description": "Total duration in milliseconds" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["mediaId", "title", "category", "posterUrl", "streamUrl", "positionMs", "durationMs", "createdAt", "updatedAt"]
+    },
+    "MediaSourceConfig": {
+      "title": "MediaSourceConfig",
+      "description": "User-imported M3U playlist, direct stream, or personal media server source.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Source display name" },
+        "sourceType": { "type": "string", "enum": ["M3U_URL", "DIRECT_STREAM", "MEDIA_SERVER"] },
+        "url": { "type": "string", "description": "Playlist or stream URL" },
+        "channelCount": { "type": "integer", "description": "Number of parsed channels" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["name", "sourceType", "url", "channelCount", "createdAt", "updatedAt"]
+    },
+    "WatchParty": {
+      "title": "WatchParty",
+      "description": "Synchronized watch party room with shared playback state.",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string", "description": "Short join code matching document ID" },
+        "hostUid": { "type": "string", "description": "UID of the room host" },
+        "hostName": { "type": "string", "description": "Display name of the host" },
+        "mediaTitle": { "type": "string", "description": "Currently playing media title" },
+        "streamUrl": { "type": "string", "description": "Currently playing stream URL" },
+        "posterUrl": { "type": "string", "description": "Artwork URL for the party stream" },
+        "playbackState": { "type": "string", "enum": ["PLAYING", "PAUSED"] },
+        "positionMs": { "type": "integer", "description": "Synced playback position in milliseconds" },
+        "partyStatus": { "type": "string", "enum": ["OPEN", "ENDED"] },
+        "memberUids": { "type": "array", "description": "Bounded list of participant UIDs" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["roomCode", "hostUid", "hostName", "mediaTitle", "streamUrl", "posterUrl", "playbackState", "positionMs", "partyStatus", "memberUids", "createdAt", "updatedAt"]
+    },
+    "PartyMessage": {
+      "title": "PartyMessage",
+      "description": "Chat message inside a Watch Party room.",
+      "type": "object",
+      "properties": {
+        "senderUid": { "type": "string", "description": "UID of sender" },
+        "senderName": { "type": "string", "description": "Display name of sender" },
+        "text": { "type": "string", "description": "Message body" },
+        "memberUids": { "type": "array", "description": "Denormalized participant UIDs for list filtering" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["senderUid", "senderName", "text", "memberUids", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile document"
+    },
+    "/users/{userId}/watchlist/{itemId}": {
+      "schema": { "$ref": "#/entities/WatchlistItem" },
+      "description": "User watchlist items"
+    },
+    "/users/{userId}/watchProgress/{itemId}": {
+      "schema": { "$ref": "#/entities/WatchProgress" },
+      "description": "User playback resume positions"
+    },
+    "/users/{userId}/sources/{sourceId}": {
+      "schema": { "$ref": "#/entities/MediaSourceConfig" },
+      "description": "User custom M3U and stream sources"
+    },
+    "/watchParties/{partyId}": {
+      "schema": { "$ref": "#/entities/WatchParty" },
+      "description": "Shared Watch Party rooms"
+    },
+    "/watchParties/{partyId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/PartyMessage" },
+      "description": "Watch Party live chat messages"
+    }
+  }
+}

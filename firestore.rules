@@ -1,0 +1,264 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidCategory(cat) {
+      return cat in ['MOVIE', 'ANIME', 'LIVE_TV', 'AUDIOBOOK', 'CUSTOM'];
+    }
+
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('photoUrl' in data) || data.photoUrl == null || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWatchlistItem(data) {
+      return data.mediaId is string && data.mediaId.size() >= 1 && data.mediaId.size() <= 128 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.category is string && isValidCategory(data.category) &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             data.streamUrl is string && data.streamUrl.size() <= 1000 &&
+             data.subtitle is string && data.subtitle.size() <= 200 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWatchProgress(data) {
+      return data.mediaId is string && data.mediaId.size() >= 1 && data.mediaId.size() <= 128 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.category is string && isValidCategory(data.category) &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             data.streamUrl is string && data.streamUrl.size() <= 1000 &&
+             data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 86400000 &&
+             data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 86400000 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMediaSource(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             data.sourceType in ['M3U_URL', 'DIRECT_STREAM', 'MEDIA_SERVER'] &&
+             data.url is string && data.url.size() >= 1 && data.url.size() <= 1000 &&
+             data.channelCount is int && data.channelCount >= 0 && data.channelCount <= 50000 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWatchParty(data) {
+      return data.roomCode is string && data.roomCode.size() >= 4 && data.roomCode.size() <= 12 && data.roomCode.matches('^[A-Z0-9]+$') &&
+             data.hostUid is string && data.hostUid.size() >= 1 && data.hostUid.size() <= 128 &&
+             data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 80 &&
+             data.mediaTitle is string && data.mediaTitle.size() >= 1 && data.mediaTitle.size() <= 200 &&
+             data.streamUrl is string && data.streamUrl.size() >= 1 && data.streamUrl.size() <= 1000 &&
+             data.posterUrl is string && data.posterUrl.size() <= 1000 &&
+             data.playbackState in ['PLAYING', 'PAUSED'] &&
+             data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 86400000 &&
+             data.partyStatus in ['OPEN', 'ENDED'] &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 20 && data.memberUids[0] is string &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPartyMessage(data) {
+      return data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 80 &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 500 &&
+             data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 20 && data.memberUids[0] is string &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'photoUrl', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+      match /watchlist/{itemId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(itemId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(itemId) &&
+                         request.auth.uid == userId &&
+                         incoming().keys().hasAll(['mediaId', 'title', 'category', 'posterUrl', 'streamUrl', 'subtitle', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['mediaId', 'title', 'category', 'posterUrl', 'streamUrl', 'subtitle', 'createdAt', 'updatedAt']) &&
+                         isValidWatchlistItem(incoming());
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(itemId) &&
+                         isValidWatchlistItem(incoming()) &&
+                         request.auth.uid == userId &&
+                         incoming().mediaId == existing().mediaId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'posterUrl', 'streamUrl', 'subtitle', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(itemId) && request.auth.uid == userId;
+      }
+
+      match /watchProgress/{itemId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(itemId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(itemId) &&
+                         request.auth.uid == userId &&
+                         incoming().keys().hasAll(['mediaId', 'title', 'category', 'posterUrl', 'streamUrl', 'positionMs', 'durationMs', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['mediaId', 'title', 'category', 'posterUrl', 'streamUrl', 'positionMs', 'durationMs', 'createdAt', 'updatedAt']) &&
+                         isValidWatchProgress(incoming());
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(itemId) &&
+                         isValidWatchProgress(incoming()) &&
+                         request.auth.uid == userId &&
+                         incoming().mediaId == existing().mediaId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'posterUrl', 'streamUrl', 'positionMs', 'durationMs', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(itemId) && request.auth.uid == userId;
+      }
+
+      match /sources/{sourceId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(sourceId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+
+        allow create: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(sourceId) &&
+                         request.auth.uid == userId &&
+                         incoming().keys().hasAll(['name', 'sourceType', 'url', 'channelCount', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['name', 'sourceType', 'url', 'channelCount', 'createdAt', 'updatedAt']) &&
+                         isValidMediaSource(incoming());
+
+        allow update: if isSignedIn() &&
+                         isValidId(userId) &&
+                         isValidId(sourceId) &&
+                         isValidMediaSource(incoming()) &&
+                         request.auth.uid == userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sourceType', 'url', 'channelCount', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(sourceId) && request.auth.uid == userId;
+      }
+    }
+
+    match /watchParties/{partyId} {
+      allow get: if isSignedIn() &&
+                    isValidId(partyId) &&
+                    (request.auth.uid in existing().memberUids || existing().partyStatus == 'OPEN');
+
+      allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+      allow create: if isSignedIn() &&
+                       isValidId(partyId) &&
+                       incoming().hostUid == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       incoming().memberUids.size() == 1 &&
+                       incoming().partyStatus == 'OPEN' &&
+                       incoming().roomCode == partyId &&
+                       incoming().keys().hasAll(['roomCode', 'hostUid', 'hostName', 'mediaTitle', 'streamUrl', 'posterUrl', 'playbackState', 'positionMs', 'partyStatus', 'memberUids', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['roomCode', 'hostUid', 'hostName', 'mediaTitle', 'streamUrl', 'posterUrl', 'playbackState', 'positionMs', 'partyStatus', 'memberUids', 'createdAt', 'updatedAt']) &&
+                       isValidWatchParty(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(partyId) &&
+                       isValidWatchParty(incoming()) &&
+                       existing().partyStatus != 'ENDED' &&
+                       incoming().hostUid == existing().hostUid &&
+                       incoming().roomCode == existing().roomCode &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (
+                           request.auth.uid == existing().hostUid &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['playbackState', 'positionMs', 'partyStatus', 'mediaTitle', 'streamUrl', 'posterUrl', 'updatedAt'])
+                         ) ||
+                         (
+                           existing().partyStatus == 'OPEN' &&
+                           !(request.auth.uid in existing().memberUids) &&
+                           incoming().memberUids.hasAll(existing().memberUids) &&
+                           incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+                           request.auth.uid in incoming().memberUids &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+                         ) ||
+                         (
+                           request.auth.uid in existing().memberUids &&
+                           request.auth.uid != existing().hostUid &&
+                           existing().memberUids.hasAll(incoming().memberUids) &&
+                           incoming().memberUids.size() == existing().memberUids.size() - 1 &&
+                           !(request.auth.uid in incoming().memberUids) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+                         )
+                       );
+
+      allow delete: if isSignedIn() && isValidId(partyId) && request.auth.uid == existing().hostUid;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() &&
+                      isValidId(partyId) &&
+                      isValidId(messageId) &&
+                      request.auth.uid in existing().memberUids;
+
+        allow list: if isSignedIn() &&
+                       isValidId(partyId) &&
+                       request.auth.uid in existing().memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(partyId) &&
+                         isValidId(messageId) &&
+                         incoming().senderUid == request.auth.uid &&
+                         request.auth.uid in incoming().memberUids &&
+                         incoming().keys().hasAll(['senderUid', 'senderName', 'text', 'memberUids', 'createdAt']) &&
+                         incoming().keys().hasOnly(['senderUid', 'senderName', 'text', 'memberUids', 'createdAt']) &&
+                         isValidPartyMessage(incoming()) &&
+                         exists(/databases/$(database)/documents/watchParties/$(partyId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/watchParties/$(partyId)).data.memberUids;
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}
