@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.MyApplication" parent="android:Theme.DeviceDefault.NoActionBar">
-        <item name="android:colorPrimary">@color/vyse_cyan</item>
-        <item name="android:windowBackground">@color/vyse_obsidian</item>
+    <style name="Theme.CineDrop" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:colorPrimary">@color/cinedrop_violet</item>
+        <item name="android:windowBackground">@color/cinedrop_black</item>
+        <item name="android:statusBarColor">@color/cinedrop_black</item>
+        <item name="android:navigationBarColor">@color/cinedrop_black</item>
         <item name="android:windowAllowReturnTransitionOverlap">true</item>
         <item name="android:windowAllowEnterTransitionOverlap">true</item>
     </style>
