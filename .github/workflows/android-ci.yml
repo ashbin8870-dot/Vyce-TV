@@ -25,6 +25,8 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36.1 build-tools;36.1.0 build-tools;36.0.0'
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
@@ -69,6 +71,6 @@ jobs:
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vysetv-universal-debug-apk
+          name: cinedrop-universal-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error

@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "VyseTV"
+rootProject.name = "CineDrop"
 
 include(":app")

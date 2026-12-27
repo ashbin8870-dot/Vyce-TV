@@ -1,6 +1,6 @@
 {
-  "name": "VyseTV",
-  "description": "All-in-one Android media hub for open cinema, anime discovery, live IPTV channels, audiobooks, and synced watchlists.",
+  "name": "CineDrop",
+  "description": "Your Entertainment. Your Way. Local-first Android Mobile & Android TV streaming app for Stremio addons, movies, series, live TV, and custom streams.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }
