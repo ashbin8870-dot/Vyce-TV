@@ -6,6 +6,8 @@ import com.cinedrop.app.data.model.StreamKind
 import com.cinedrop.app.data.model.UiState
 import com.cinedrop.app.data.remote.InMemoryCineDropStore
 import com.cinedrop.app.data.remote.StremioService
+import com.cinedrop.app.data.remote.TorrentFileParser
+import com.cinedrop.app.data.remote.WatchNowBehavior
 import com.cinedrop.app.ui.viewmodel.VyseViewModel
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.Dispatchers
@@ -21,9 +23,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import java.net.InetSocketAddress
+import java.security.MessageDigest
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CineDropStremioTest {
@@ -432,6 +436,257 @@ class CineDropStremioTest {
         assertEquals("kitsu:123:1", service.resolveQueryId("series", "kitsu:123", null))
         assertEquals("kitsu:123:7", service.resolveQueryId("series", "kitsu:123", "kitsu:123:7"))
         assertEquals("tt0111161", service.resolveQueryId("movie", "tt0111161", null))
+        assertEquals("yt_id:UCxyz", service.resolveQueryId("channel", "yt_id:UCxyz", null))
+        assertEquals("yt_id:UCxyz:dQw4w9WgXcQ", service.resolveQueryId("series", "yt_id:UCxyz:dQw4w9WgXcQ", null))
+    }
+
+    @Test
+    fun stremioCatalog_preservesRequiredExtraOptionsAndLoadsMoreThanFourShelves() = runTest {
+        server.createContext("/multicatalog/manifest.json") { ex ->
+            val body = """
+                {
+                  "id": "org.test.multicatalog",
+                  "name": "MegaCatalog",
+                  "version": "1.0.0",
+                  "description": "5 catalogs including required extra options and channel",
+                  "types": ["movie", "series", "channel"],
+                  "resources": ["catalog"],
+                  "catalogs": [
+                    {
+                      "type": "movie",
+                      "id": "year",
+                      "name": "New Releases",
+                      "extraRequired": ["genre"],
+                      "extra": [{"name": "genre", "isRequired": true, "options": ["2026", "2025"]}]
+                    },
+                    {"type": "movie", "id": "cat2", "name": "Catalog 2"},
+                    {"type": "movie", "id": "cat3", "name": "Catalog 3"},
+                    {"type": "series", "id": "cat4", "name": "Catalog 4"},
+                    {"type": "channel", "id": "ch1", "name": ""}
+                  ]
+                }
+            """.trimIndent()
+            ex.respondJson(200, body)
+        }
+        server.createContext("/multicatalog/catalog/movie/year/genre=2026.json") { ex ->
+            ex.respondJson(200, """{"metas":[{"id":"tt9001","type":"movie","name":"Year 2026 Hit"}]}""")
+        }
+        server.createContext("/multicatalog/catalog/movie/cat2.json") { ex ->
+            ex.respondJson(200, """{"metas":[{"id":"tt9002","type":"movie","name":"Movie Two"}]}""")
+        }
+        server.createContext("/multicatalog/catalog/movie/cat3.json") { ex ->
+            ex.respondJson(200, """{"metas":[{"id":"tt9003","type":"movie","name":"Movie Three"}]}""")
+        }
+        server.createContext("/multicatalog/catalog/series/cat4.json") { ex ->
+            ex.respondJson(200, """{"metas":[{"id":"tt9004","type":"series","name":"Series Four"}]}""")
+        }
+        server.createContext("/multicatalog/catalog/channel/ch1.json") { ex ->
+            ex.respondJson(200, """{"metas":[{"id":"yt_id:UC123","type":"channel","name":"Blender Studio"}]}""")
+        }
+
+        val store = InMemoryCineDropStore()
+        store.markDefaultsSeeded()
+        val vm = VyseViewModel(
+            repository = null,
+            currentUserId = "local_test_multi",
+            stremioService = StremioService(ioDispatcher = testDispatcher),
+            localStore = store
+        )
+        advanceUntilIdle()
+
+        vm.importStremioAddons("$baseUrl/multicatalog/manifest.json")
+        advanceUntilIdle()
+
+        val manifest = vm.stremioAddons.value.single()
+        assertEquals(5, manifest.catalogs.size)
+        val requiredCat = manifest.catalogs.first { it.id == "year" }
+        assertEquals("genre=2026", requiredCat.defaultExtraPath)
+
+        val shelves = vm.stremioCatalogShelves.value
+        assertEquals(5, shelves.size)
+        assertTrue(shelves.any { it.catalogName == "New Releases" && it.items.first().title == "Year 2026 Hit" })
+        val channelShelf = shelves.first { it.catalogType == "channel" }
+        assertEquals(MediaCategory.LIVE_TV, channelShelf.items.first().category)
+    }
+
+    @Test
+    fun youtubeChannel_synthesizesHtmlStreamWhenVideosHaveYtIdWithoutStreams() = runTest {
+        server.createContext("/ytaddon/manifest.json") { ex ->
+            val body = """
+                {
+                  "id": "org.test.yt",
+                  "name": "YouTube Channels",
+                  "version": "1.0.0",
+                  "description": "YT channels",
+                  "types": ["channel"],
+                  "idPrefixes": ["yt_id:"],
+                  "resources": ["catalog", "meta"],
+                  "catalogs": [{"type": "channel", "id": "featured", "name": ""}]
+                }
+            """.trimIndent()
+            ex.respondJson(200, body)
+        }
+        server.createContext("/ytaddon/meta/channel/yt_id:UCxyz.json") { ex ->
+            val body = """
+                {
+                  "meta": {
+                    "id": "yt_id:UCxyz",
+                    "type": "channel",
+                    "name": "Creator Channel",
+                    "videos": [
+                      {"id": "yt_id:UCxyz:dQw4w9WgXcQ", "title": "Creator Episode 1", "season": 1, "episode": 1}
+                    ]
+                  }
+                }
+            """.trimIndent()
+            ex.respondJson(200, body)
+        }
+
+        val service = StremioService(ioDispatcher = testDispatcher)
+        val manifest = service.fetchManifest("$baseUrl/ytaddon/manifest.json").getOrThrow()
+        val channelItem = MediaItemUi(
+            id = "stremio_1_channel_yt_id:UCxyz",
+            title = "Creator Channel",
+            subtitle = "YouTube Channels",
+            description = "",
+            category = MediaCategory.LIVE_TV,
+            posterUrl = "",
+            imdbId = "yt_id:UCxyz",
+            stremioType = "channel",
+            stremioAddonUrl = manifest.manifestUrl
+        )
+        val details = service.fetchMeta(listOf(manifest), channelItem).getOrThrow()
+        assertNotNull(details)
+        assertEquals(1, details!!.videos.size)
+        val synthesized = details.videos.first().streams.singleOrNull()
+        assertNotNull(synthesized)
+        assertTrue(synthesized!!.isYoutube)
+        assertEquals(StreamKind.HTML_PAGE, synthesized.kind)
+        assertTrue(synthesized.url.contains("youtube.com/embed/dQw4w9WgXcQ"))
+    }
+
+    @Test
+    fun watchNowAutoPlay_ranksStreamsProvidesFallbackAndPersistsBehavior() = runTest {
+        server.createContext("/autorank_meta/manifest.json") { ex ->
+            val body = """
+                {
+                  "id": "org.test.autometa",
+                  "name": "AutoMeta",
+                  "version": "1.0.0",
+                  "description": "Test meta",
+                  "types": ["movie"],
+                  "idPrefixes": ["tt"],
+                  "resources": ["meta", "stream"],
+                  "catalogs": []
+                }
+            """.trimIndent()
+            ex.respondJson(200, body)
+        }
+        server.createContext("/autorank_meta/stream/movie/tt5555555.json") { ex ->
+            val body = """
+                {
+                  "streams": [
+                    {"title": "Slow Web Fallback", "ytId": "M7lc1UVf-VE"},
+                    {"title": "Direct 720p Backup", "url": "https://cdn.example.com/auto_720p.mp4"},
+                    {"title": "Direct 1080p Primary", "url": "https://cdn.example.com/auto_1080p.mp4"}
+                  ]
+                }
+            """.trimIndent()
+            ex.respondJson(200, body)
+        }
+
+        val store = InMemoryCineDropStore()
+        store.markDefaultsSeeded()
+        val vm = VyseViewModel(
+            repository = null,
+            currentUserId = "local_test_auto",
+            stremioService = StremioService(ioDispatcher = testDispatcher),
+            localStore = store
+        )
+        advanceUntilIdle()
+
+        assertEquals(WatchNowBehavior.ASK, vm.settings.value.resolvedWatchNowBehavior)
+        vm.setWatchNowBehavior(WatchNowBehavior.MANUAL_SELECT)
+        assertEquals(WatchNowBehavior.MANUAL_SELECT, store.loadSettings().resolvedWatchNowBehavior)
+        val exported = vm.exportBackupJson()
+        vm.setWatchNowBehavior(WatchNowBehavior.AUTO_PLAY)
+        vm.restoreBackupJson(exported)
+        advanceUntilIdle()
+        assertEquals(WatchNowBehavior.MANUAL_SELECT, vm.settings.value.resolvedWatchNowBehavior)
+
+        val rankedKinds = vm.rankStreamsForAutoPlay(
+            listOf(
+                com.cinedrop.app.data.model.StreamOption(id = "yt", title = "YT", kind = StreamKind.HTML_PAGE, isYoutube = true),
+                com.cinedrop.app.data.model.StreamOption(id = "p2p", title = "Torrent", kind = StreamKind.TORRENT, infoHash = "08ada5a7a6183aae1e09d831df6748d566095a10"),
+                com.cinedrop.app.data.model.StreamOption(id = "mp4", title = "MP4", kind = StreamKind.DIRECT_VIDEO, url = "https://cdn.example.com/v.mp4")
+            )
+        ).map { it.kind }
+        assertEquals(listOf(StreamKind.DIRECT_VIDEO, StreamKind.TORRENT, StreamKind.HTML_PAGE), rankedKinds)
+
+        vm.importStremioAddons("$baseUrl/autorank_meta/manifest.json")
+        advanceUntilIdle()
+
+        val item = MediaItemUi(
+            id = "stremio_movie_tt5555555",
+            title = "Auto Play Movie",
+            subtitle = "Test",
+            description = "Desc",
+            category = MediaCategory.MOVIE,
+            posterUrl = "",
+            imdbId = "tt5555555",
+            stremioType = "movie"
+        )
+        vm.watchNowAutoPlay(item)
+        advanceUntilIdle()
+
+        val firstPlayback = vm.playbackRequest.value
+        assertNotNull(firstPlayback)
+        assertEquals("https://cdn.example.com/auto_720p.mp4", firstPlayback!!.streamUrl)
+        assertEquals(StreamKind.DIRECT_VIDEO, firstPlayback.streamKind)
+        assertEquals(2, firstPlayback.fallbackStreams.size)
+
+        vm.tryNextPlaybackSource()
+        advanceUntilIdle()
+        val secondPlayback = vm.playbackRequest.value
+        assertNotNull(secondPlayback)
+        assertEquals("https://cdn.example.com/auto_1080p.mp4", secondPlayback!!.streamUrl)
+        assertEquals(1, secondPlayback.fallbackStreams.size)
+        assertTrue(secondPlayback.fallbackStreams.first().isYoutube)
+
+        vm.tryNextPlaybackSource()
+        advanceUntilIdle()
+        val thirdPlayback = vm.playbackRequest.value
+        assertNotNull(thirdPlayback)
+        assertEquals(StreamKind.HTML_PAGE, thirdPlayback!!.streamKind)
+        assertTrue(thirdPlayback.fallbackStreams.isEmpty())
+    }
+
+    @Test
+    fun torrentFileParser_parseInfoDictBytes_verifiesSha1AndExtractsFiles() {
+        val dummyPiecesHash = "01234567890123456789"
+        val infoBytes = "d6:lengthi1048576e4:name10:sample.mp412:piece lengthi262144e6:pieces20:${dummyPiecesHash}e"
+            .toByteArray(Charsets.ISO_8859_1)
+        val expectedHash = MessageDigest.getInstance("SHA-1").digest(infoBytes)
+
+        val meta = TorrentFileParser.parseInfoDictBytes(
+            expectedInfoHashBytes = expectedHash,
+            infoBytes = infoBytes,
+            trackers = listOf("udp://tracker.opentrackr.org:1337/announce")
+        )
+        assertEquals("sample.mp4", meta.name)
+        assertEquals(262_144L, meta.pieceLength)
+        assertEquals(1, meta.pieceHashes.size)
+        assertEquals(1, meta.files.size)
+        assertEquals("sample.mp4", meta.files.first().path)
+        assertEquals(1_048_576L, meta.files.first().length)
+
+        val wrongHash = expectedHash.copyOf().also { it[0] = (it[0].toInt() xor 0xFF).toByte() }
+        try {
+            TorrentFileParser.parseInfoDictBytes(wrongHash, infoBytes)
+            fail("Expected SHA-1 mismatch exception")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
     }
 
     private fun com.sun.net.httpserver.HttpExchange.respondJson(status: Int, body: String) {

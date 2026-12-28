@@ -5,6 +5,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,7 +37,11 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.ceil
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.random.Random
 
@@ -272,8 +279,59 @@ object TorrentFileParser {
 
         val infoRaw = torrentBytes.copyOfRange(info.rawStart, info.rawEnd)
         val infoHashBytes = MessageDigest.getInstance("SHA-1").digest(infoRaw)
-        val infoHashHex = infoHashBytes.toHex()
 
+        val trackers = mutableListOf<String>()
+        (root.entries["announce"] as? BValue.BBytes)?.asUtf8()?.let { if (it.isNotBlank()) trackers.add(it) }
+        (root.entries["announce-list"] as? BValue.BList)?.items?.forEach { tier ->
+            (tier as? BValue.BList)?.items?.forEach { tr ->
+                (tr as? BValue.BBytes)?.asUtf8()?.let { if (it.isNotBlank()) trackers.add(it) }
+            }
+        }
+
+        val webSeeds = mutableListOf<String>()
+        when (val urlList = root.entries["url-list"]) {
+            is BValue.BBytes -> urlList.asUtf8().takeIf { it.startsWith("http", ignoreCase = true) }?.let(webSeeds::add)
+            is BValue.BList -> urlList.items.forEach { entry ->
+                (entry as? BValue.BBytes)?.asUtf8()?.takeIf { it.startsWith("http", ignoreCase = true) }?.let(webSeeds::add)
+            }
+            else -> Unit
+        }
+
+        return parseInfoDict(
+            info = info,
+            infoHashBytes = infoHashBytes,
+            trackers = trackers,
+            webSeeds = webSeeds
+        )
+    }
+
+    fun parseInfoDictBytes(
+        expectedInfoHashBytes: ByteArray,
+        infoBytes: ByteArray,
+        trackers: List<String> = emptyList(),
+        webSeeds: List<String> = emptyList()
+    ): ParsedTorrentMetadata {
+        val digest = MessageDigest.getInstance("SHA-1").digest(infoBytes)
+        if (!digest.contentEquals(expectedInfoHashBytes)) {
+            throw IllegalArgumentException("Torrent metadata SHA-1 mismatch")
+        }
+        val info = BencodeDecoder.decode(infoBytes) as? BValue.BDict
+            ?: throw IllegalArgumentException("Invalid bencoded torrent info dictionary")
+        return parseInfoDict(
+            info = info,
+            infoHashBytes = expectedInfoHashBytes,
+            trackers = trackers,
+            webSeeds = webSeeds
+        )
+    }
+
+    private fun parseInfoDict(
+        info: BValue.BDict,
+        infoHashBytes: ByteArray,
+        trackers: List<String>,
+        webSeeds: List<String>
+    ): ParsedTorrentMetadata {
+        val infoHashHex = infoHashBytes.toHex()
         val name = (info.entries["name"] as? BValue.BBytes)?.asUtf8()?.ifBlank { "Torrent" } ?: "Torrent"
         val pieceLength = (info.entries["piece length"] as? BValue.BInt)?.value ?: 262_144L
 
@@ -303,23 +361,6 @@ object TorrentFileParser {
             offset = singleLength
         }
 
-        val trackers = mutableListOf<String>()
-        (root.entries["announce"] as? BValue.BBytes)?.asUtf8()?.let { if (it.isNotBlank()) trackers.add(it) }
-        (root.entries["announce-list"] as? BValue.BList)?.items?.forEach { tier ->
-            (tier as? BValue.BList)?.items?.forEach { tr ->
-                (tr as? BValue.BBytes)?.asUtf8()?.let { if (it.isNotBlank()) trackers.add(it) }
-            }
-        }
-
-        val webSeeds = mutableListOf<String>()
-        when (val urlList = root.entries["url-list"]) {
-            is BValue.BBytes -> urlList.asUtf8().takeIf { it.startsWith("http", ignoreCase = true) }?.let(webSeeds::add)
-            is BValue.BList -> urlList.items.forEach { entry ->
-                (entry as? BValue.BBytes)?.asUtf8()?.takeIf { it.startsWith("http", ignoreCase = true) }?.let(webSeeds::add)
-            }
-            else -> Unit
-        }
-
         return ParsedTorrentMetadata(
             infoHashHex = infoHashHex,
             infoHashBytes = infoHashBytes,
@@ -346,10 +387,15 @@ class TorrentStreamEngine(
 
     private var serverSocket: ServerSocket? = null
     private var sessionJob: Job? = null
-    private val peerId: ByteArray = ("-VY1000-" + Random.nextBytes(12).toHex().take(12)).toByteArray(Charsets.US_ASCII)
+    private val peerId: ByteArray = ("-CD1000-" + Random.nextBytes(12).toHex().take(12)).toByteArray(Charsets.US_ASCII)
 
     private val blockCache = ConcurrentHashMap<Long, ByteArray>()
+    private val inFlightBlocks = ConcurrentHashMap<Long, Long>()
     private val totalBytesDownloaded = AtomicLong(0L)
+    private val requestedAbsOffset = AtomicLong(-1L)
+    private val connectedPeerCount = AtomicInteger(0)
+    private val activeMetadata = AtomicReference<ParsedTorrentMetadata?>(null)
+    private val activeSelectedFile = AtomicReference<TorrentFileEntry?>(null)
     private var activeExternalUrl: String = ""
 
     fun configureExternalServerUrl(url: String) {
@@ -367,7 +413,7 @@ class TorrentStreamEngine(
 
         runCatching {
             val cleanInput = sourceUrlOrMagnet.trim()
-            val metadata: ParsedTorrentMetadata?
+            var metadata: ParsedTorrentMetadata?
             val magnet: MagnetInfo?
 
             if (torrentFileBytes != null) {
@@ -382,7 +428,10 @@ class TorrentStreamEngine(
                 metadata = null
                 magnet = MagnetParser.parse(MagnetParser.buildMagnetUri(hex, title, extraTrackers))
             } else if (cleanInput.startsWith("http", ignoreCase = true)) {
-                val req = Request.Builder().url(cleanInput).build()
+                val req = Request.Builder()
+                    .url(cleanInput)
+                    .header("User-Agent", "CineDrop/1.0.0")
+                    .build()
                 val bytes = httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("HTTP ${resp.code} downloading .torrent")
                     resp.body?.bytes() ?: error("Empty .torrent file")
@@ -395,19 +444,13 @@ class TorrentStreamEngine(
 
             val infoHashHex = metadata?.infoHashHex ?: magnet!!.infoHashHex
             val infoHashBytes = metadata?.infoHashBytes ?: magnet!!.infoHashBytes
-            val trackers = ((metadata?.trackers ?: magnet!!.trackers) + extraTrackers).distinct()
-            val webSeeds = metadata?.webSeeds ?: magnet!!.webSeeds
+            val initialTrackers = ((metadata?.trackers ?: magnet!!.trackers) + extraTrackers).distinct()
+            val initialWebSeeds = metadata?.webSeeds ?: magnet!!.webSeeds
             val displayTitle = title.ifBlank { metadata?.name ?: magnet?.displayName ?: "Torrent Stream" }
 
-            // Select target file inside torrent
-            val selectedFile = selectPlayableFile(metadata?.files.orEmpty(), preferredFileIdx)
-            val fileName = selectedFile?.path ?: displayTitle
-            val fileLength = selectedFile?.length ?: magnet?.exactLength ?: 0L
-            val fileOffset = selectedFile?.offset ?: 0L
-
             // Check optional external torrent streaming server (TorrServer / Stremio server) if no direct WebSeed
-            if (activeExternalUrl.isNotBlank() && webSeeds.isEmpty()) {
-                val magnetUri = MagnetParser.buildMagnetUri(infoHashHex, displayTitle, trackers)
+            if (activeExternalUrl.isNotBlank() && initialWebSeeds.isEmpty()) {
+                val magnetUri = MagnetParser.buildMagnetUri(infoHashHex, displayTitle, initialTrackers)
                 val encodedMagnet = URLEncoder.encode(magnetUri, "UTF-8")
                 val externalStream = if (activeExternalUrl.contains("11470")) {
                     "$activeExternalUrl/$infoHashHex/${preferredFileIdx ?: 0}"
@@ -419,12 +462,33 @@ class TorrentStreamEngine(
                     title = displayTitle,
                     infoHash = infoHashHex,
                     stateLabel = "External Torrent Server",
-                    selectedFileName = fileName,
-                    totalBytes = fileLength,
+                    selectedFileName = displayTitle,
+                    totalBytes = magnet?.exactLength ?: 0L,
                     localStreamUrl = externalStream
                 )
                 return@runCatching externalStream
             }
+
+            // Resolve .torrent metadata via public cache mirrors when magnet/infoHash has no embedded metadata or webseed
+            if (metadata == null && initialWebSeeds.isEmpty()) {
+                _status.value = TorrentSessionStatus(
+                    active = true,
+                    title = displayTitle,
+                    infoHash = infoHashHex,
+                    stateLabel = "Fetching torrent metadata…",
+                    selectedFileName = displayTitle
+                )
+                metadata = fetchCachedTorrentMetadata(infoHashHex, infoHashBytes)
+            }
+
+            val trackers = ((metadata?.trackers.orEmpty()) + initialTrackers).distinct()
+            val webSeeds = (initialWebSeeds + metadata?.webSeeds.orEmpty()).distinct()
+            val selectedFile = selectPlayableFile(metadata?.files.orEmpty(), preferredFileIdx)
+            activeMetadata.set(metadata)
+            activeSelectedFile.set(selectedFile)
+
+            val fileName = selectedFile?.path ?: displayTitle
+            val fileLength = selectedFile?.length ?: magnet?.exactLength ?: 0L
 
             val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
             serverSocket = server
@@ -443,7 +507,11 @@ class TorrentStreamEngine(
                 active = true,
                 title = displayTitle,
                 infoHash = infoHashHex,
-                stateLabel = if (!resolvedWebSeedUrl.isNullOrBlank()) "WebSeed + Swarm" else "Connecting to Trackers…",
+                stateLabel = when {
+                    !resolvedWebSeedUrl.isNullOrBlank() -> "WebSeed + Swarm"
+                    metadata != null -> "Connecting to swarm…"
+                    else -> "Resolving peers & metadata…"
+                },
                 selectedFileName = fileName,
                 totalBytes = probedSize,
                 localStreamUrl = localUrl
@@ -464,14 +532,12 @@ class TorrentStreamEngine(
                     }
                 }
 
-                // Start P2P tracker discovery & peer connections in background
                 val swarmJob = launch {
                     runTrackerAndPeerDiscovery(
                         infoHashBytes = infoHashBytes,
                         trackers = trackers,
-                        metadata = metadata,
-                        fileOffset = fileOffset,
-                        fileLength = probedSize
+                        preferredFileIdx = preferredFileIdx,
+                        initialTrackers = trackers
                     )
                 }
 
@@ -481,11 +547,10 @@ class TorrentStreamEngine(
                         launch {
                             handleLocalHttpClient(
                                 socket = clientSocket,
-                                fileName = fileName,
-                                fileLength = probedSize,
-                                fileOffset = fileOffset,
-                                webSeedUrl = resolvedWebSeedUrl,
-                                metadata = metadata
+                                fallbackTitle = displayTitle,
+                                fallbackLength = probedSize,
+                                preferredFileIdx = preferredFileIdx,
+                                webSeedUrl = resolvedWebSeedUrl
                             )
                         }
                     }
@@ -505,8 +570,46 @@ class TorrentStreamEngine(
         runCatching { serverSocket?.close() }
         serverSocket = null
         blockCache.clear()
+        inFlightBlocks.clear()
         totalBytesDownloaded.set(0L)
+        requestedAbsOffset.set(-1L)
+        connectedPeerCount.set(0)
+        activeMetadata.set(null)
+        activeSelectedFile.set(null)
         _status.value = TorrentSessionStatus()
+    }
+
+    private fun fetchCachedTorrentMetadata(
+        infoHashHex: String,
+        expectedHashBytes: ByteArray
+    ): ParsedTorrentMetadata? {
+        val upper = infoHashHex.uppercase()
+        val cacheClient = httpClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .build()
+        val candidates = listOf(
+            "https://itorrents.org/torrent/$upper.torrent",
+            "https://torrage.info/torrent.php?h=$upper"
+        )
+        for (url in candidates) {
+            val parsed = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "Mozilla/5.0 (compatible; CineDrop/1.0.0)")
+                    .build()
+                cacheClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val bytes = resp.body?.bytes() ?: return@use null
+                    if (bytes.isEmpty()) return@use null
+                    val meta = TorrentFileParser.parse(bytes)
+                    if (!meta.infoHashBytes.contentEquals(expectedHashBytes)) return@use null
+                    meta
+                }
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
     }
 
     private fun selectPlayableFile(
@@ -543,7 +646,11 @@ class TorrentStreamEngine(
 
     private fun probeRemoteContentLength(url: String): Long {
         return runCatching {
-            val req = Request.Builder().url(url).head().build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "CineDrop/1.0.0")
+                .head()
+                .build()
             httpClient.newCall(req).execute().use { resp ->
                 resp.header("Content-Length")?.toLongOrNull() ?: 0L
             }
@@ -553,128 +660,309 @@ class TorrentStreamEngine(
     private suspend fun runTrackerAndPeerDiscovery(
         infoHashBytes: ByteArray,
         trackers: List<String>,
-        metadata: ParsedTorrentMetadata?,
-        fileOffset: Long,
-        fileLength: Long
+        preferredFileIdx: Int?,
+        initialTrackers: List<String>
     ) {
+        val peerSets = coroutineScope {
+            trackers.take(8).map { tr ->
+                async(Dispatchers.IO) {
+                    when {
+                        tr.startsWith("http://", ignoreCase = true) || tr.startsWith("https://", ignoreCase = true) ->
+                            announceHttpTracker(tr, infoHashBytes)
+                        tr.startsWith("udp://", ignoreCase = true) ->
+                            announceUdpTracker(tr, infoHashBytes)
+                        else -> emptyList()
+                    }
+                }
+            }.awaitAll()
+        }
         val peers = LinkedHashSet<InetSocketAddress>()
-        for (tr in trackers.take(8)) {
-            val found = when {
-                tr.startsWith("http://", ignoreCase = true) || tr.startsWith("https://", ignoreCase = true) ->
-                    announceHttpTracker(tr, infoHashBytes)
-                tr.startsWith("udp://", ignoreCase = true) ->
-                    announceUdpTracker(tr, infoHashBytes)
-                else -> emptyList()
-            }
-            peers.addAll(found)
-            if (found.isNotEmpty()) {
-                _status.value = _status.value.copy(
-                    totalPeersFound = peers.size,
-                    stateLabel = if (_status.value.stateLabel.contains("WebSeed")) "WebSeed + ${peers.size} Peers" else "Swarm: ${peers.size} Peers"
-                )
-            }
+        peerSets.forEach { peers.addAll(it) }
+
+        if (peers.isEmpty()) {
+            _status.value = _status.value.copy(
+                stateLabel = if (_status.value.stateLabel.contains("WebSeed")) _status.value.stateLabel else "No peers reachable from trackers"
+            )
+            return
         }
 
-        if (peers.isEmpty() || metadata == null || metadata.pieceLength <= 0L) return
+        _status.value = _status.value.copy(
+            totalPeersFound = peers.size,
+            stateLabel = if (_status.value.stateLabel.contains("WebSeed")) "WebSeed + ${peers.size} Peers" else "Swarm: ${peers.size} Peers"
+        )
 
-        var connected = 0
-        val pieceLen = metadata.pieceLength
-        val startPiece = (fileOffset / pieceLen).toInt()
-        val endPiece = (((fileOffset + fileLength).coerceAtLeast(1L) - 1L) / pieceLen).toInt()
+        val queue = peers.take(12).toMutableList()
+        val workerLock = Any()
 
-        for (peer in peers.take(6)) {
-            if (!scope.isActive) break
-            runCatching {
-                Socket().use { sock ->
-                    sock.connect(peer, 3500)
-                    sock.soTimeout = 5000
-                    val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
-                    val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
+        coroutineScope {
+            repeat(4) {
+                launch(Dispatchers.IO) {
+                    while (isActive) {
+                        val nextPeer = synchronized(workerLock) {
+                            if (queue.isEmpty()) null else queue.removeAt(0)
+                        } ?: break
+                        runPeerWorker(
+                            peer = nextPeer,
+                            infoHashBytes = infoHashBytes,
+                            preferredFileIdx = preferredFileIdx,
+                            initialTrackers = initialTrackers
+                        )
+                    }
+                }
+            }
+        }
+    }
 
-                    // BEP-3 Handshake
-                    out.writeByte(19)
-                    out.write("BitTorrent protocol".toByteArray(Charsets.US_ASCII))
-                    out.write(ByteArray(8))
-                    out.write(infoHashBytes)
-                    out.write(peerId)
+    private fun runPeerWorker(
+        peer: InetSocketAddress,
+        infoHashBytes: ByteArray,
+        preferredFileIdx: Int?,
+        initialTrackers: List<String>
+    ) {
+        var didIncrementPeer = false
+        runCatching {
+            Socket().use { sock ->
+                sock.connect(peer, 3500)
+                sock.soTimeout = 7000
+                val out = DataOutputStream(BufferedOutputStream(sock.getOutputStream()))
+                val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
+
+                // BEP-3 Handshake with BEP-10 extension bit (reserved[5] = 0x10)
+                val myReserved = ByteArray(8).apply { this[5] = 0x10 }
+                out.writeByte(19)
+                out.write("BitTorrent protocol".toByteArray(Charsets.US_ASCII))
+                out.write(myReserved)
+                out.write(infoHashBytes)
+                out.write(peerId)
+                out.flush()
+
+                val pstrlen = input.readUnsignedByte()
+                if (pstrlen != 19) return@use
+                val proto = ByteArray(19)
+                input.readFully(proto)
+                val peerReserved = ByteArray(8)
+                input.readFully(peerReserved)
+                val respHash = ByteArray(20)
+                input.readFully(respHash)
+                val respPeer = ByteArray(20)
+                input.readFully(respPeer)
+
+                if (!respHash.contentEquals(infoHashBytes)) return@use
+                val count = connectedPeerCount.incrementAndGet()
+                didIncrementPeer = true
+                _status.value = _status.value.copy(
+                    peersConnected = count,
+                    stateLabel = if (activeMetadata.get() == null) "Fetching metadata ($count peers)" else "P2P Streaming ($count peers)"
+                )
+
+                val supportsExt = (peerReserved[5].toInt() and 0x10) != 0
+                if (supportsExt) {
+                    val extHandshake = "d1:md11:ut_metadatai1eee".toByteArray(Charsets.US_ASCII)
+                    out.writeInt(2 + extHandshake.size)
+                    out.writeByte(20)
+                    out.writeByte(0)
+                    out.write(extHandshake)
                     out.flush()
+                }
 
-                    val pstrlen = input.readUnsignedByte()
-                    if (pstrlen != 19) return@use
-                    val proto = ByteArray(19)
-                    input.readFully(proto)
-                    val reserved = ByteArray(8)
-                    input.readFully(reserved)
-                    val respHash = ByteArray(20)
-                    input.readFully(respHash)
-                    val respPeer = ByteArray(20)
-                    input.readFully(respPeer)
+                // Send Interested (id = 2)
+                out.writeInt(1)
+                out.writeByte(2)
+                out.flush()
 
-                    if (!respHash.contentEquals(infoHashBytes)) return@use
-                    connected++
-                    _status.value = _status.value.copy(
-                        peersConnected = connected,
-                        stateLabel = "P2P Streaming ($connected peers)"
-                    )
+                var peerUtMetadataId: Int? = null
+                var peerMetadataSize = 0
+                var metadataPieces = arrayOfNulls<ByteArray>(0)
+                var unchoked = false
+                var pendingDataRequests = 0
+                val blockSize = 16_384
 
-                    // Send Interested (id = 2)
-                    out.writeInt(1)
-                    out.writeByte(2)
-                    out.flush()
+                fun maybeQueueBlockRequests() {
+                    val meta = activeMetadata.get() ?: return
+                    val selFile = activeSelectedFile.get()
+                    val fOff = selFile?.offset ?: 0L
+                    val fLen = selFile?.length ?: meta.totalSize
+                    if (!unchoked || meta.pieceLength <= 0L || fLen <= 0L) return
 
-                    // Wait for Unchoke and request sequential pieces
-                    var nextPiece = startPiece
-                    var nextBlockOffset = 0
-                    val blockSize = 16_384
-                    var unchoked = false
+                    while (pendingDataRequests < 4) {
+                        val req = pickNextBlockRequest(meta, fOff, fLen, blockSize) ?: break
+                        sendPieceRequest(out, req.first, req.second, req.third)
+                        pendingDataRequests++
+                    }
+                }
 
-                    while (scope.isActive && nextPiece <= endPiece) {
-                        val msgLen = try {
-                            input.readInt()
-                        } catch (_: EOFException) {
-                            break
+                while (sessionJob?.isActive == true) {
+                    val msgLen = try {
+                        input.readInt()
+                    } catch (_: EOFException) {
+                        break
+                    }
+                    if (msgLen == 0) continue
+                    if (msgLen < 0 || msgLen > 4 * 1024 * 1024) break
+                    val msgId = input.readUnsignedByte()
+                    val payloadLen = msgLen - 1
+                    when (msgId) {
+                        1 -> { // Unchoke
+                            unchoked = true
+                            maybeQueueBlockRequests()
                         }
-                        if (msgLen == 0) continue
-                        val msgId = input.readUnsignedByte()
-                        val payloadLen = msgLen - 1
-                        when (msgId) {
-                            1 -> { // Unchoke
-                                unchoked = true
-                                sendPieceRequest(out, nextPiece, nextBlockOffset, min(blockSize, (pieceLen - nextBlockOffset).toInt()))
-                            }
-                            7 -> { // Piece block
-                                val pieceIdx = input.readInt()
-                                val begin = input.readInt()
-                                val dataLen = payloadLen - 8
-                                if (dataLen > 0) {
-                                    val block = ByteArray(dataLen)
-                                    input.readFully(block)
-                                    val absOffset = pieceIdx.toLong() * pieceLen + begin.toLong()
-                                    if (blockCache.size < 160) {
-                                        blockCache[absOffset] = block
+                        0 -> { // Choke
+                            unchoked = false
+                            pendingDataRequests = 0
+                        }
+                        20 -> { // BEP-10 Extended Message
+                            if (payloadLen < 1) continue
+                            val extId = input.readUnsignedByte()
+                            val extPayload = ByteArray(payloadLen - 1)
+                            input.readFully(extPayload)
+
+                            if (extId == 0 && activeMetadata.get() == null) {
+                                val dict = runCatching { BencodeDecoder.decode(extPayload) as? BValue.BDict }.getOrNull()
+                                val mDict = dict?.entries?.get("m") as? BValue.BDict
+                                val remoteUtId = (mDict?.entries?.get("ut_metadata") as? BValue.BInt)?.value?.toInt()
+                                val metaSize = (dict?.entries?.get("metadata_size") as? BValue.BInt)?.value?.toInt() ?: 0
+                                if (remoteUtId != null && metaSize in 1..(16 * 1024 * 1024)) {
+                                    peerUtMetadataId = remoteUtId
+                                    peerMetadataSize = metaSize
+                                    val countPieces = ceil(metaSize / 16384.0).toInt().coerceAtLeast(1)
+                                    metadataPieces = arrayOfNulls(countPieces)
+                                    for (p in 0 until countPieces) {
+                                        val reqDict = "d8:msg_typei0e5:piecei${p}ee".toByteArray(Charsets.US_ASCII)
+                                        out.writeInt(2 + reqDict.size)
+                                        out.writeByte(20)
+                                        out.writeByte(remoteUtId)
+                                        out.write(reqDict)
                                     }
+                                    out.flush()
+                                }
+                            } else if (extId == 1 && peerUtMetadataId != null && activeMetadata.get() == null) {
+                                val decoded = runCatching { BencodeDecoder.decode(extPayload) as? BValue.BDict }.getOrNull()
+                                val msgType = (decoded?.entries?.get("msg_type") as? BValue.BInt)?.value?.toInt()
+                                val pieceIdx = (decoded?.entries?.get("piece") as? BValue.BInt)?.value?.toInt()
+                                if (msgType == 1 && pieceIdx != null && pieceIdx in metadataPieces.indices) {
+                                    val chunkBytes = extPayload.copyOfRange(decoded.rawEnd, extPayload.size)
+                                    metadataPieces[pieceIdx] = chunkBytes
+                                    if (metadataPieces.all { it != null }) {
+                                        val totalMeta = ByteArray(peerMetadataSize)
+                                        var cursor = 0
+                                        for (chunk in metadataPieces) {
+                                            val c = chunk!!
+                                            val copyLen = min(c.size, totalMeta.size - cursor)
+                                            if (copyLen > 0) {
+                                                System.arraycopy(c, 0, totalMeta, cursor, copyLen)
+                                                cursor += copyLen
+                                            }
+                                        }
+                                        runCatching {
+                                            val parsedMeta = TorrentFileParser.parseInfoDictBytes(
+                                                expectedInfoHashBytes = infoHashBytes,
+                                                infoBytes = totalMeta,
+                                                trackers = initialTrackers
+                                            )
+                                            val picked = selectPlayableFile(parsedMeta.files, preferredFileIdx)
+                                            if (activeMetadata.compareAndSet(null, parsedMeta)) {
+                                                activeSelectedFile.set(picked)
+                                                _status.value = _status.value.copy(
+                                                    selectedFileName = picked?.path ?: parsedMeta.name,
+                                                    totalBytes = picked?.length ?: parsedMeta.totalSize,
+                                                    stateLabel = "P2P Streaming (${connectedPeerCount.get()} peers)"
+                                                )
+                                            }
+                                            maybeQueueBlockRequests()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        7 -> { // Piece block
+                            val meta = activeMetadata.get()
+                            val pieceIdx = input.readInt()
+                            val begin = input.readInt()
+                            val dataLen = payloadLen - 8
+                            if (dataLen > 0) {
+                                val block = ByteArray(dataLen)
+                                input.readFully(block)
+                                if (meta != null && meta.pieceLength > 0L) {
+                                    val absOffset = pieceIdx.toLong() * meta.pieceLength + begin.toLong()
+                                    if (blockCache.size > 384) {
+                                        val focus = requestedAbsOffset.get()
+                                        val victim = blockCache.keys.maxByOrNull { kotlin.math.abs(it - focus) }
+                                        if (victim != null) blockCache.remove(victim)
+                                    }
+                                    blockCache[absOffset] = block
+                                    inFlightBlocks.remove(absOffset)
                                     totalBytesDownloaded.addAndGet(dataLen.toLong())
-                                    nextBlockOffset += dataLen
-                                    if (nextBlockOffset >= pieceLen) {
-                                        nextPiece++
-                                        nextBlockOffset = 0
-                                    }
-                                    if (unchoked && nextPiece <= endPiece) {
-                                        sendPieceRequest(out, nextPiece, nextBlockOffset, min(blockSize, (pieceLen - nextBlockOffset).toInt()))
-                                    }
                                 }
+                                pendingDataRequests = (pendingDataRequests - 1).coerceAtLeast(0)
+                                maybeQueueBlockRequests()
                             }
-                            else -> {
-                                if (payloadLen > 0) {
-                                    val skip = ByteArray(payloadLen)
-                                    input.readFully(skip)
-                                }
+                        }
+                        else -> {
+                            if (payloadLen > 0) {
+                                val skip = ByteArray(payloadLen)
+                                input.readFully(skip)
                             }
                         }
                     }
                 }
             }
         }
+        if (didIncrementPeer) {
+            val remaining = connectedPeerCount.decrementAndGet().coerceAtLeast(0)
+            _status.value = _status.value.copy(peersConnected = remaining)
+        }
+    }
+
+    private fun pickNextBlockRequest(
+        meta: ParsedTorrentMetadata,
+        fileOffset: Long,
+        fileLength: Long,
+        blockSize: Int
+    ): Triple<Int, Int, Int>? {
+        val pieceLen = meta.pieceLength
+        val fileEndAbs = (fileOffset + fileLength).coerceAtMost(meta.totalSize)
+        if (pieceLen <= 0L || fileEndAbs <= fileOffset) return null
+        val now = System.currentTimeMillis()
+
+        fun isBlockNeeded(abs: Long): Boolean {
+            val existing = blockCache.entries.any { (s, b) -> abs >= s && abs < s + b.size }
+            if (existing) return false
+            val inflightAt = inFlightBlocks[abs]
+            return inflightAt == null || (now - inflightAt) > 4000L
+        }
+
+        val candidates = mutableListOf<Long>()
+        val prio = requestedAbsOffset.get()
+        if (prio in fileOffset until fileEndAbs) {
+            val aligned = (prio / blockSize) * blockSize
+            for (step in 0 until 6) {
+                val cand = aligned + step.toLong() * blockSize
+                if (cand < fileEndAbs) candidates.add(cand)
+            }
+        }
+
+        val seqStart = (fileOffset / blockSize) * blockSize
+        var scan = max(seqStart, prio.takeIf { it in fileOffset until fileEndAbs } ?: seqStart)
+        var guard = 0
+        while (scan < fileEndAbs && candidates.size < 16 && guard < 128) {
+            if (scan !in candidates) candidates.add(scan)
+            scan += blockSize
+            guard++
+        }
+
+        for (abs in candidates) {
+            if (abs < fileOffset || abs >= fileEndAbs) continue
+            if (isBlockNeeded(abs)) {
+                inFlightBlocks[abs] = now
+                val pieceIdx = (abs / pieceLen).toInt()
+                val begin = (abs % pieceLen).toInt()
+                val maxPieceRemain = (pieceLen - begin).toInt()
+                val maxTotalRemain = (fileEndAbs - abs).toInt().coerceAtLeast(1)
+                val len = min(blockSize, min(maxPieceRemain, maxTotalRemain))
+                if (len > 0) return Triple(pieceIdx, begin, len)
+            }
+        }
+        return null
     }
 
     private fun sendPieceRequest(out: DataOutputStream, pieceIndex: Int, offset: Int, length: Int) {
@@ -803,11 +1091,10 @@ class TorrentStreamEngine(
 
     private fun handleLocalHttpClient(
         socket: Socket,
-        fileName: String,
-        fileLength: Long,
-        fileOffset: Long,
-        webSeedUrl: String?,
-        metadata: ParsedTorrentMetadata?
+        fallbackTitle: String,
+        fallbackLength: Long,
+        preferredFileIdx: Int?,
+        webSeedUrl: String?
     ) {
         socket.use { client ->
             val reader = client.getInputStream().bufferedReader(Charsets.US_ASCII)
@@ -824,6 +1111,19 @@ class TorrentStreamEngine(
                 }
             }
 
+            if (webSeedUrl.isNullOrBlank() && activeMetadata.get() == null) {
+                val waitDeadline = System.currentTimeMillis() + 4500L
+                while (activeMetadata.get() == null && sessionJob?.isActive == true && System.currentTimeMillis() < waitDeadline) {
+                    Thread.sleep(60L)
+                }
+            }
+
+            val meta = activeMetadata.get()
+            val selFile = activeSelectedFile.get() ?: selectPlayableFile(meta?.files.orEmpty(), preferredFileIdx)
+            val fileName = selFile?.path ?: fallbackTitle
+            val fileOffset = selFile?.offset ?: 0L
+            val fileLength = selFile?.length ?: meta?.totalSize ?: fallbackLength
+
             val out = BufferedOutputStream(client.getOutputStream())
             val mimeType = when {
                 fileName.endsWith(".mkv", ignoreCase = true) -> "video/x-matroska"
@@ -832,16 +1132,16 @@ class TorrentStreamEngine(
             }
 
             if (webSeedUrl.isNullOrBlank()) {
-                // Serve from cached P2P blocks if available, else wait briefly for piece arrival
                 val totalLen = fileLength.coerceAtLeast(1L)
                 val (start, end) = parseByteRange(rangeHeader, totalLen)
                 val contentLen = (end - start + 1L).coerceAtLeast(0L)
-                val statusLine = if (rangeHeader != null) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
+                val hasKnownLength = fileLength > 0L
+                val statusLine = if (rangeHeader != null && hasKnownLength) "HTTP/1.1 206 Partial Content" else "HTTP/1.1 200 OK"
                 val headers = buildString {
                     append("$statusLine\r\n")
                     append("Content-Type: $mimeType\r\n")
-                    append("Accept-Ranges: bytes\r\n")
-                    if (fileLength > 0L) {
+                    if (hasKnownLength) {
+                        append("Accept-Ranges: bytes\r\n")
                         append("Content-Length: $contentLen\r\n")
                         if (rangeHeader != null) {
                             append("Content-Range: bytes $start-$end/$fileLength\r\n")
@@ -850,15 +1150,18 @@ class TorrentStreamEngine(
                     append("Connection: close\r\n\r\n")
                 }
                 out.write(headers.toByteArray(Charsets.US_ASCII))
-                if (method != "HEAD") {
-                    streamFromPeerCache(out, fileOffset + start, contentLen, metadata)
+                out.flush()
+                if (method != "HEAD" && (hasKnownLength || meta != null)) {
+                    streamFromPeerCache(out, fileOffset + start, contentLen)
                 }
                 out.flush()
                 return
             }
 
             // Proxy Range request through WebSeed with live byte telemetry
-            val reqBuilder = Request.Builder().url(webSeedUrl)
+            val reqBuilder = Request.Builder()
+                .url(webSeedUrl)
+                .header("User-Agent", "CineDrop/1.0.0")
             if (method == "HEAD") reqBuilder.head()
             if (!rangeHeader.isNullOrBlank()) reqBuilder.header("Range", rangeHeader)
 
@@ -896,13 +1199,13 @@ class TorrentStreamEngine(
     private fun streamFromPeerCache(
         out: BufferedOutputStream,
         absStart: Long,
-        length: Long,
-        metadata: ParsedTorrentMetadata?
+        length: Long
     ) {
         var remaining = length
         var pos = absStart
-        val emptyDeadlineMs = System.currentTimeMillis() + 6000L
+        var lastProgressMs = System.currentTimeMillis()
         while (remaining > 0L && sessionJob?.isActive == true) {
+            requestedAbsOffset.set(pos)
             val matchingEntry = blockCache.entries.firstOrNull { (blockStart, bytes) ->
                 pos >= blockStart && pos < blockStart + bytes.size
             }
@@ -911,11 +1214,13 @@ class TorrentStreamEngine(
                 val avail = matchingEntry.value.size - offsetInBlock
                 val toWrite = min(avail.toLong(), remaining).toInt()
                 out.write(matchingEntry.value, offsetInBlock, toWrite)
+                out.flush()
                 pos += toWrite
                 remaining -= toWrite
+                lastProgressMs = System.currentTimeMillis()
             } else {
-                if (System.currentTimeMillis() > emptyDeadlineMs && metadata == null) break
-                Thread.sleep(60L)
+                if (System.currentTimeMillis() - lastProgressMs > 15_000L) break
+                Thread.sleep(50L)
             }
         }
     }

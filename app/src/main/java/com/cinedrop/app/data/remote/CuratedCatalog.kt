@@ -16,7 +16,7 @@ object CuratedCatalog {
             category = MediaCategory.MOVIE,
             posterUrl = "https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg",
             bannerUrl = "https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg",
-            streamUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4",
+            streamUrl = "https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8",
             year = "2012",
             rating = "8.1",
             durationLabel = "12m",
@@ -31,7 +31,7 @@ object CuratedCatalog {
             category = MediaCategory.MOVIE,
             posterUrl = "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg",
             bannerUrl = "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg",
-            streamUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4",
+            streamUrl = "https://webtorrent.io/torrents/Sintel/Sintel.mp4",
             year = "2010",
             rating = "8.4",
             durationLabel = "15m",
@@ -46,7 +46,7 @@ object CuratedCatalog {
             category = MediaCategory.MOVIE,
             posterUrl = "https://peach.blender.org/wp-content/uploads/title_anouncement.jpg",
             bannerUrl = "https://peach.blender.org/wp-content/uploads/title_anouncement.jpg",
-            streamUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4",
+            streamUrl = "https://webtorrent.io/torrents/Big%20Buck%20Bunny/Big%20Buck%20Bunny.mp4",
             year = "2008",
             rating = "7.9",
             durationLabel = "10m",
@@ -55,47 +55,47 @@ object CuratedCatalog {
         ),
         MediaItemUi(
             id = "cinema_elephants_dream",
-            title = "Elephants Dream",
-            subtitle = "Orange Open Movie • Surreal",
-            description = "Proog and Emo navigate a towering, unpredictable clockwork machine where reality shifts with every thought and memory.",
+            title = "Mux Adaptive Cinema",
+            subtitle = "Big Buck Bunny • Adaptive HLS",
+            description = "Multi-bitrate HTTP Live Streaming showcase featuring multi-resolution adaptive switching and crisp surround audio tracks.",
             category = MediaCategory.MOVIE,
-            posterUrl = "https://orange.blender.org/wp-content/themes/orange/images/media/gallery/s1_proog.jpg",
-            bannerUrl = "https://orange.blender.org/wp-content/themes/orange/images/media/gallery/s1_proog.jpg",
-            streamUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ElephantsDream.mp4",
-            year = "2006",
-            rating = "7.4",
-            durationLabel = "11m",
-            genres = listOf("Surreal", "Sci-Fi", "Classic"),
-            sourceLabel = "Open Cinema"
-        ),
-        MediaItemUi(
-            id = "cinema_bigger_blazes",
-            title = "For Bigger Blazes",
-            subtitle = "Open Cinema • Showcase Reel",
-            description = "High-contrast theatrical showcase reel designed to test HDR luminance, deep obsidian blacks, and crisp surround dynamics.",
-            category = MediaCategory.MOVIE,
-            posterUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ForBiggerBlazes.jpg",
-            bannerUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ForBiggerBlazes.jpg",
-            streamUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4",
-            year = "2015",
-            rating = "7.6",
-            durationLabel = "15s",
-            genres = listOf("Showcase", "HDR Test"),
+            posterUrl = "https://peach.blender.org/wp-content/uploads/bbb-splash.png",
+            bannerUrl = "https://peach.blender.org/wp-content/uploads/bbb-splash.png",
+            streamUrl = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+            year = "2024",
+            rating = "8.0",
+            durationLabel = "10m",
+            genres = listOf("Animation", "Adaptive HLS"),
             sourceLabel = "Open Stream"
         ),
         MediaItemUi(
-            id = "cinema_bigger_escapes",
-            title = "For Bigger Escapes",
-            subtitle = "Open Cinema • Adventure Reel",
-            description = "Sweeping aerial landscapes and fast-cut adventure sequences showcasing adaptive bitrate playback in Media3.",
+            id = "cinema_sintel_hd_trailer",
+            title = "Sintel (1080p Showcase)",
+            subtitle = "Blender Foundation • 1080p Master",
+            description = "High-definition theatrical trailer showcasing sharp dark-scene contrast and clear Dolby-grade surround mixing.",
             category = MediaCategory.MOVIE,
-            posterUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ForBiggerEscapes.jpg",
-            bannerUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ForBiggerEscapes.jpg",
-            streamUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4",
+            posterUrl = "https://media.w3.org/2010/05/sintel/poster.png",
+            bannerUrl = "https://media.w3.org/2010/05/sintel/poster.png",
+            streamUrl = "https://download.blender.org/durian/trailer/sintel_trailer-1080p.mp4",
+            year = "2010",
+            rating = "8.2",
+            durationLabel = "1m",
+            genres = listOf("Showcase", "Fantasy"),
+            sourceLabel = "Blender Open Movie"
+        ),
+        MediaItemUi(
+            id = "cinema_w3c_showcase",
+            title = "W3C Open Cinema Reel",
+            subtitle = "Open Cinema • Direct MP4",
+            description = "Compact HD test reel hosted by the World Wide Web Consortium for instant Media3 direct playback verification.",
+            category = MediaCategory.MOVIE,
+            posterUrl = "https://orange.blender.org/wp-content/themes/orange/images/media/gallery/s1_proog.jpg",
+            bannerUrl = "https://orange.blender.org/wp-content/themes/orange/images/media/gallery/s1_proog.jpg",
+            streamUrl = "https://media.w3.org/2010/05/sintel/trailer.mp4",
             year = "2015",
-            rating = "7.8",
-            durationLabel = "15s",
-            genres = listOf("Adventure", "Showcase"),
+            rating = "7.7",
+            durationLabel = "1m",
+            genres = listOf("Showcase", "Direct MP4"),
             sourceLabel = "Open Stream"
         )
     )
@@ -126,7 +126,7 @@ object CuratedCatalog {
             category = MediaCategory.TORRENT,
             posterUrl = "https://peach.blender.org/wp-content/uploads/title_anouncement.jpg",
             bannerUrl = "https://peach.blender.org/wp-content/uploads/title_anouncement.jpg",
-            streamUrl = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&ws=https%3A%2F%2Fcommondatastorage.googleapis.com%2Fgtv-videos-bucket%2Fsample%2FBigBuckBunny.mp4",
+            streamUrl = "magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c&dn=Big+Buck+Bunny&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2FBig%2520Buck%2520Bunny%2FBig%2520Buck%2520Bunny.mp4",
             streamKind = StreamKind.TORRENT,
             year = "2008",
             rating = "7.9",
@@ -139,25 +139,25 @@ object CuratedCatalog {
 
     val openHtmlStreams: List<MediaItemUi> = listOf(
         MediaItemUi(
-            id = "html_blender_tears",
-            title = "Tears of Steel (HTML5 Embed)",
+            id = "html_blender_sintel",
+            title = "Sintel (HTML5 Embed)",
             subtitle = "Interactive HTML5 WebView Player",
             description = "Watch inside CineDrop's hardware-accelerated HTML5 player with automatic video stream detection and one-tap Media3 handoff.",
             category = MediaCategory.HTML_STREAM,
-            posterUrl = "https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg",
-            bannerUrl = "https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg",
+            posterUrl = "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg",
+            bannerUrl = "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg",
             streamUrl = """
                 <!DOCTYPE html>
                 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
                 <style>body{margin:0;background:#000000;display:flex;align-items:center;justify-content:center;height:100vh;}
                 video{width:100%;height:100%;max-height:100vh;background:#000;}</style></head>
-                <body><video controls autoplay playsinline poster="https://mango.blender.org/wp-content/uploads/2013/05/01_thom_celia_bridge.jpg">
-                <source src="https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4" type="video/mp4"/>
+                <body><video controls autoplay playsinline poster="https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg">
+                <source src="https://webtorrent.io/torrents/Sintel/Sintel.mp4" type="video/mp4"/>
                 </video></body></html>
             """.trimIndent(),
             streamKind = StreamKind.HTML_PAGE,
-            year = "2012",
-            rating = "8.1",
+            year = "2010",
+            rating = "8.4",
             durationLabel = "HTML5",
             genres = listOf("HTML5", "WebView", "Embed"),
             sourceLabel = "HTML5 Player"
@@ -168,8 +168,8 @@ object CuratedCatalog {
             subtitle = "Public Web Page Stream",
             description = "Loads a live remote HTML5 video page directly inside the WebView stream player with automatic stream extraction.",
             category = MediaCategory.HTML_STREAM,
-            posterUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ForBiggerBlazes.jpg",
-            bannerUrl = "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/images/ForBiggerBlazes.jpg",
+            posterUrl = "https://media.w3.org/2010/05/sintel/poster.png",
+            bannerUrl = "https://media.w3.org/2010/05/sintel/poster.png",
             streamUrl = "https://www.w3.org/2010/05/video/mediaevents.html",
             streamKind = StreamKind.HTML_PAGE,
             year = "HTML5",
@@ -183,9 +183,9 @@ object CuratedCatalog {
     val presetStremioAddons: List<Pair<String, String>> = listOf(
         "Cinemeta (Catalogs)" to "https://v3-cinemeta.strem.io/manifest.json",
         "Public Domain Movies (Streams)" to "https://caching.stremio.net/publicdomainmovies.now.sh/manifest.json",
-        "WatchHub (Where to Stream)" to "https://watchhub.strem.io/manifest.json",
         "OpenSubtitles v3 (Subtitles)" to "https://opensubtitles-v3.strem.io/manifest.json",
-        "YouTube Channels" to "https://v3-channels.strem.io/manifest.json"
+        "YouTube Channels" to "https://v3-channels.strem.io/manifest.json",
+        "WatchHub (Where to Stream)" to "https://watchhub.strem.io/manifest.json"
     )
 
     val builtInLiveChannels: List<M3uChannel> = listOf(
@@ -206,9 +206,9 @@ object CuratedCatalog {
             sourceName = "CineDrop Curated"
         ),
         M3uChannel(
-            id = "live_akamai_sintel",
+            id = "live_akamai_hls",
             name = "Akamai Adaptive Test Feed",
-            streamUrl = "https://bitdash-a.akamaihd.net/content/sintel/hls/playlist.m3u8",
+            streamUrl = "https://cph-p2p-msl.akamaized.net/hls/live/2000341/test/master.m3u8",
             logoUrl = "https://durian.blender.org/wp-content/uploads/2010/06/05.8b_comp_000272.jpg",
             group = "Live Video",
             sourceName = "CineDrop Curated"
@@ -216,7 +216,7 @@ object CuratedCatalog {
         M3uChannel(
             id = "radio_groove_salad",
             name = "SomaFM Groove Salad",
-            streamUrl = "https://ice1.somafm.com/groovesalad-128-mp3",
+            streamUrl = "https://ice6.somafm.com/groovesalad-128-aac",
             logoUrl = "https://somafm.com/img3/groovesalad-400.jpg",
             group = "Music & Radio",
             sourceName = "CineDrop Curated"
@@ -224,7 +224,7 @@ object CuratedCatalog {
         M3uChannel(
             id = "radio_space_station",
             name = "SomaFM Space Station",
-            streamUrl = "https://ice1.somafm.com/spacestation-128-mp3",
+            streamUrl = "https://ice4.somafm.com/spacestation-128-aac",
             logoUrl = "https://somafm.com/img3/spacestation-400.jpg",
             group = "Music & Radio",
             sourceName = "CineDrop Curated"

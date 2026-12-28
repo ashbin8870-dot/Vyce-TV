@@ -87,6 +87,7 @@ import com.cinedrop.app.data.model.UiState
 import com.cinedrop.app.data.remote.CineDropSettings
 import com.cinedrop.app.data.remote.CuratedCatalog
 import com.cinedrop.app.data.remote.StremioAddonCatalogEntry
+import com.cinedrop.app.data.remote.WatchNowBehavior
 import com.cinedrop.app.ui.theme.AmoledBlack
 import com.cinedrop.app.ui.theme.AmoledCardBorder
 import com.cinedrop.app.ui.theme.AmoledElevated
@@ -114,6 +115,7 @@ fun AddonsSettingsScreen(
     onRemoveAddon: (manifestUrl: String) -> Unit,
     onLoadAddonDirectory: (catalogId: String) -> Unit,
     onSetPreferExternalPlayer: (Boolean) -> Unit,
+    onSetWatchNowBehavior: (WatchNowBehavior) -> Unit,
     onSetPreferredSubtitleLang: (String) -> Unit,
     onUpdateTorrentServerUrl: (String) -> Unit,
     onExportBackupJson: () -> String,
@@ -483,6 +485,38 @@ fun AddonsSettingsScreen(
                                 checkedTrackColor = ElectricViolet
                             )
                         )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text("Watch Now Default Mode", style = MaterialTheme.typography.titleSmall, color = Color.White)
+                    Text(
+                        "Choose whether clicking Watch Now asks every time, starts Auto Play, or opens Manual source selection",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(WatchNowBehavior.entries) { mode ->
+                            val selected = settings.resolvedWatchNowBehavior == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSetWatchNowBehavior(mode) },
+                                label = { Text(mode.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ElectricViolet,
+                                    selectedLabelColor = Color.White,
+                                    containerColor = AmoledElevated,
+                                    labelColor = TextSecondary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = AmoledCardBorder
+                                ),
+                                modifier = Modifier
+                                    .tvFocusRing(RoundedCornerShape(10.dp))
+                                    .testTag("watch_now_mode_${mode.name}")
+                            )
+                        }
                     }
 
                     Text("Default Subtitle Language", style = MaterialTheme.typography.titleSmall, color = Color.White)

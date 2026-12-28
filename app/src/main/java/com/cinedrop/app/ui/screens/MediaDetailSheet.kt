@@ -1,7 +1,9 @@
 package com.cinedrop.app.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +39,8 @@ import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -48,12 +54,14 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +84,7 @@ import com.cinedrop.app.data.model.StremioSubtitleTrack
 import com.cinedrop.app.data.model.StremioVideoItem
 import com.cinedrop.app.data.model.UiState
 import com.cinedrop.app.data.remote.StremioAddonStreamResult
+import com.cinedrop.app.data.remote.WatchNowBehavior
 import com.cinedrop.app.ui.theme.AmberCoral
 import com.cinedrop.app.ui.theme.AmoledCardBorder
 import com.cinedrop.app.ui.theme.AmoledElevated
@@ -88,8 +97,9 @@ import com.cinedrop.app.ui.theme.WarmAmber
 import com.cinedrop.app.ui.tv.rememberIsTvDevice
 import com.cinedrop.app.ui.tv.tvFocusRing
 import com.cinedrop.app.ui.tv.tvFocusableCard
+import kotlinx.coroutines.launch
 
-@kotlin.OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun MediaDetailSheet(
     item: MediaItemUi,
@@ -101,10 +111,12 @@ fun MediaDetailSheet(
     isSavedInWatchlist: Boolean,
     isFavorite: Boolean,
     resumePositionMs: Long,
+    watchNowBehavior: WatchNowBehavior = WatchNowBehavior.ASK,
     cloudPartyEnabled: Boolean = false,
     onDismiss: () -> Unit,
-    onPlay: (Long) -> Unit,
+    onAutoPlay: (Long) -> Unit,
     onPlayExternal: () -> Unit,
+    onChangeWatchNowBehavior: (WatchNowBehavior) -> Unit = {},
     onSelectEpisode: (StremioVideoItem) -> Unit,
     onSelectStreamOption: (StreamOption, Boolean) -> Unit,
     onToggleWatchlist: () -> Unit,
@@ -115,7 +127,11 @@ fun MediaDetailSheet(
     val isTv = rememberIsTvDevice()
     val primaryFocusRequester = remember { FocusRequester() }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val coroutineScope = rememberCoroutineScope()
+    val streamsBringIntoView = remember { BringIntoViewRequester() }
     var selectedAddonFilter by remember(item.id, selectedEpisodeId) { mutableStateOf<String?>(null) }
+    var showWatchModeDialog by remember(item.id) { mutableStateOf(false) }
+    var highlightManualStreams by remember(item.id) { mutableStateOf(false) }
 
     val metaDetails = (metaState as? UiState.Success)?.data
     val displayTitle = metaDetails?.name?.ifBlank { item.title } ?: item.title
@@ -127,6 +143,16 @@ fun MediaDetailSheet(
     val displayGenres = metaDetails?.genres?.ifEmpty { item.genres } ?: item.genres
     val displayDescription = metaDetails?.description?.ifBlank { item.description } ?: item.description
     val videos = metaDetails?.videos.orEmpty()
+
+    val resolvedStreams = (streamsState as? UiState.Success)?.data.orEmpty()
+    val isResolvingStreams = streamsState is UiState.Loading || metaState is UiState.Loading
+
+    val triggerManualSelect: () -> Unit = {
+        highlightManualStreams = true
+        coroutineScope.launch {
+            runCatching { streamsBringIntoView.bringIntoView() }
+        }
+    }
 
     val seasons = remember(videos) {
         videos.mapNotNull { it.season }.distinct().sorted()
@@ -143,6 +169,127 @@ fun MediaDetailSheet(
         if (isTv) {
             runCatching { primaryFocusRequester.requestFocus() }
         }
+    }
+
+    if (showWatchModeDialog) {
+        AlertDialog(
+            onDismissRequest = { showWatchModeDialog = false },
+            containerColor = AmoledSurface,
+            titleContentColor = Color.White,
+            textContentColor = TextSecondary,
+            title = { Text("Watch Now • Playback Mode", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Choose how to play \"$displayTitle\":",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Surface(
+                        color = AmoledElevated,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, ElectricViolet.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                            .tvFocusableCard(
+                                shape = RoundedCornerShape(14.dp),
+                                onClick = {
+                                    showWatchModeDialog = false
+                                    onAutoPlay(resumePositionMs)
+                                }
+                            )
+                            .testTag("watch_now_dialog_auto")
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Auto Play (Best Source)", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                            val topHint = resolvedStreams.firstOrNull()?.let {
+                                "Top source: ${it.addonName.ifBlank { it.title }} • automatic fallback"
+                            } ?: if (isResolvingStreams) {
+                                "Resolves addons automatically and starts fastest stream"
+                            } else {
+                                "Automatically picks fastest playable stream with fallback"
+                            }
+                            Text(topHint, style = MaterialTheme.typography.bodySmall, color = SoftViolet)
+                        }
+                    }
+                    Surface(
+                        color = AmoledElevated,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, AmoledCardBorder, RoundedCornerShape(14.dp))
+                            .tvFocusableCard(
+                                shape = RoundedCornerShape(14.dp),
+                                onClick = {
+                                    showWatchModeDialog = false
+                                    triggerManualSelect()
+                                }
+                            )
+                            .testTag("watch_now_dialog_manual")
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Manual Play (Pick Source)", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (resolvedStreams.isNotEmpty()) {
+                                    "Choose manually from ${resolvedStreams.size} stream source${if (resolvedStreams.size == 1) "" else "s"}"
+                                } else {
+                                    "Scroll to Available Streams and pick a source manually"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                    Surface(
+                        color = AmoledElevated,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, AmoledCardBorder, RoundedCornerShape(14.dp))
+                            .clickable {
+                                showWatchModeDialog = false
+                                onPlayExternal()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = SoftViolet, modifier = Modifier.size(18.dp))
+                            Text("Open in External Player", style = MaterialTheme.typography.labelLarge, color = SoftViolet)
+                        }
+                    }
+                    Text("Default preference:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        WatchNowBehavior.entries.forEach { mode ->
+                            val selected = watchNowBehavior == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onChangeWatchNowBehavior(mode) },
+                                label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = ElectricViolet,
+                                    selectedLabelColor = Color.White,
+                                    containerColor = AmoledElevated,
+                                    labelColor = TextSecondary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = AmoledCardBorder
+                                )
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showWatchModeDialog = false }) {
+                    Text("Close", color = TextSecondary)
+                }
+            }
+        )
     }
 
     ModalBottomSheet(
@@ -282,52 +429,104 @@ fun MediaDetailSheet(
 
                 Spacer(modifier = Modifier.height(18.dp))
 
-                val hasDirectPlayable = item.streamUrl.isNotBlank() || item.infoHash.isNotBlank()
-                if (hasDirectPlayable) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            when (watchNowBehavior) {
+                                WatchNowBehavior.ASK -> showWatchModeDialog = true
+                                WatchNowBehavior.AUTO_PLAY -> onAutoPlay(resumePositionMs)
+                                WatchNowBehavior.MANUAL_SELECT -> triggerManualSelect()
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet, contentColor = Color.White),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                            .focusRequester(primaryFocusRequester)
+                            .tvFocusRing(RoundedCornerShape(14.dp))
+                            .testTag("detail_play_button")
                     ) {
-                        Button(
-                            onClick = { onPlay(resumePositionMs) },
-                            colors = ButtonDefaults.buttonColors(containerColor = ElectricViolet, contentColor = Color.White),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(50.dp)
-                                .focusRequester(primaryFocusRequester)
-                                .tvFocusRing(RoundedCornerShape(14.dp))
-                                .testTag("detail_play_button")
-                        ) {
-                            val icon = when (item.streamKind) {
-                                StreamKind.TORRENT -> Icons.Default.CloudDownload
-                                StreamKind.HTML_PAGE -> Icons.Default.Language
-                                StreamKind.DIRECT_VIDEO -> Icons.Default.PlayArrow
-                            }
-                            Icon(icon, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            val label = when {
-                                item.streamKind == StreamKind.TORRENT -> "Stream Torrent"
-                                item.streamKind == StreamKind.HTML_PAGE -> "Open HTML5 Stream"
-                                resumePositionMs > 5000L -> "Resume Playback"
-                                else -> "Watch Now"
-                            }
-                            Text(label, fontWeight = FontWeight.Bold)
+                        val icon = when {
+                            item.streamKind == StreamKind.TORRENT && item.infoHash.isNotBlank() -> Icons.Default.CloudDownload
+                            item.streamKind == StreamKind.HTML_PAGE && item.streamUrl.isNotBlank() -> Icons.Default.Language
+                            else -> Icons.Default.PlayArrow
                         }
-                        OutlinedButton(
-                            onClick = onPlayExternal,
-                            shape = RoundedCornerShape(14.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp),
-                            modifier = Modifier
-                                .height(50.dp)
-                                .tvFocusRing(RoundedCornerShape(14.dp))
-                                .testTag("detail_external_play_button")
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "External player", tint = SoftViolet)
+                        Icon(icon, contentDescription = null)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        val label = when {
+                            resumePositionMs > 5000L -> "Resume • Watch Now"
+                            item.streamKind == StreamKind.TORRENT && item.infoHash.isNotBlank() -> "Watch Now (Torrent)"
+                            item.streamKind == StreamKind.HTML_PAGE && item.streamUrl.isNotBlank() -> "Watch Now (HTML5)"
+                            else -> "Watch Now"
                         }
+                        Text(label, fontWeight = FontWeight.Bold)
                     }
-                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = onPlayExternal,
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        modifier = Modifier
+                            .height(50.dp)
+                            .tvFocusRing(RoundedCornerShape(14.dp))
+                            .testTag("detail_external_play_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "External player", tint = SoftViolet)
+                    }
                 }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { onAutoPlay(resumePositionMs) },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .tvFocusRing(RoundedCornerShape(12.dp))
+                            .testTag("detail_auto_play_button")
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = SoftViolet, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isResolvingStreams && resolvedStreams.isEmpty()) "Auto Play (Finding…)" else "Auto Play Best",
+                            color = SoftViolet,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = triggerManualSelect,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .tvFocusRing(RoundedCornerShape(12.dp))
+                            .testTag("detail_manual_play_button")
+                    ) {
+                        Icon(Icons.Default.Tune, contentDescription = null, tint = SoftViolet, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        val manualText = when {
+                            resolvedStreams.isNotEmpty() -> "Manual (${resolvedStreams.size})"
+                            isResolvingStreams -> "Manual (Loading…)"
+                            else -> "Manual Sources"
+                        }
+                        Text(
+                            text = manualText,
+                            color = SoftViolet,
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -339,13 +538,6 @@ fun MediaDetailSheet(
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
-                            .then(
-                                if (!hasDirectPlayable) {
-                                    Modifier.focusRequester(primaryFocusRequester)
-                                } else {
-                                    Modifier
-                                }
-                            )
                             .tvFocusRing(RoundedCornerShape(14.dp))
                             .testTag("detail_favorite_button")
                     ) {
@@ -452,21 +644,62 @@ fun MediaDetailSheet(
 
                 // Stremio Addon Streams & Alternate Sources
                 Spacer(modifier = Modifier.height(20.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bringIntoViewRequester(streamsBringIntoView)
+                        .then(
+                            if (highlightManualStreams) {
+                                Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(ElectricViolet.copy(alpha = 0.08f))
+                                    .border(1.dp, ElectricViolet.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                                    .padding(10.dp)
+                            } else {
+                                Modifier
+                            }
+                        )
                 ) {
-                    Text(
-                        text = "Available Streams",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    if (addonResults.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
                         Text(
-                            text = "${addonResults.size} addon${if (addonResults.size == 1) "" else "s"} queried",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = SoftViolet
+                            text = "Available Streams",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (highlightManualStreams) {
+                                Surface(
+                                    color = ElectricViolet.copy(alpha = 0.22f),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(
+                                        text = "MANUAL PICK",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = SoftViolet,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            if (addonResults.isNotEmpty()) {
+                                Text(
+                                    text = "${addonResults.size} addon${if (addonResults.size == 1) "" else "s"} queried",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SoftViolet
+                                )
+                            }
+                        }
+                    }
+                    if (highlightManualStreams) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Tap a stream card below to play it in-app or open externally.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
                         )
                     }
                 }

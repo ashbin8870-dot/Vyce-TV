@@ -100,11 +100,14 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import com.cinedrop.app.data.model.StremioSubtitleTrack
 import com.cinedrop.app.ui.theme.AmoledCardBorder
 import com.cinedrop.app.ui.theme.AmoledElevated
@@ -121,8 +124,9 @@ import kotlinx.coroutines.delay
 private data class MediaTrackChoice(
     val id: String,
     val label: String,
-    val groupIndex: Int,
-    val trackIndex: Int,
+    val groupIndex: Int = -1,
+    val trackIndex: Int = -1,
+    val addonSubUrl: String? = null,
     val selected: Boolean
 )
 
@@ -139,8 +143,10 @@ fun VyseMediaPlayerSurface(
     externalPlayWhenReady: Boolean? = null,
     externalSeekPositionMs: Long? = null,
     isFullscreen: Boolean = false,
+    fallbackStreamLabel: String? = null,
     onToggleFullscreen: (() -> Unit)? = null,
     onOpenExternal: (() -> Unit)? = null,
+    onTryNextStream: (() -> Unit)? = null,
     onNextEpisode: (() -> Unit)? = null,
     onPlaybackStateChanged: ((isPlaying: Boolean, positionMs: Long) -> Unit)? = null,
     onProgressTick: ((positionMs: Long, durationMs: Long) -> Unit)? = null,
@@ -149,18 +155,30 @@ fun VyseMediaPlayerSurface(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val isTv = rememberIsTvDevice()
+    val sharedOkHttp = remember {
+        OkHttpClient.Builder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .build()
+    }
     val exoPlayer = remember(context, httpHeaders) {
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(20_000)
-        val mergedHeaders = buildMap {
-            put("User-Agent", "CineDrop/1.0.0 (Android; Media3)")
-            putAll(httpHeaders)
-        }
-        httpFactory.setDefaultRequestProperties(mergedHeaders)
+        val userAgent = httpHeaders.entries.firstOrNull {
+            it.key.equals("User-Agent", ignoreCase = true)
+        }?.value ?: "CineDrop/1.0.0 (Android; Media3)"
+        val extraHeaders = httpHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+        val httpFactory = OkHttpDataSource.Factory(sharedOkHttp)
+            .setUserAgent(userAgent)
+            .apply {
+                if (extraHeaders.isNotEmpty()) {
+                    setDefaultRequestProperties(extraHeaders)
+                }
+            }
         val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
-        ExoPlayer.Builder(context)
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+        ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
     }
@@ -168,6 +186,7 @@ fun VyseMediaPlayerSurface(
     var isPlaying by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var subtitleNotice by remember { mutableStateOf<String?>(null) }
     var positionMs by remember { mutableLongStateOf(initialPositionMs) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var showControls by remember { mutableStateOf(true) }
@@ -180,44 +199,81 @@ fun VyseMediaPlayerSurface(
     var showAudioPicker by remember { mutableStateOf(false) }
     var showSubtitlePicker by remember { mutableStateOf(false) }
 
+    var failedAddonSubUrls by remember(streamUrl) { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedAddonSubUrl by remember(streamUrl, subtitles, preferredSubtitleLang) {
+        val defaultMatch = if (preferredSubtitleLang.isBlank()) {
+            null
+        } else {
+            subtitles.firstOrNull { sub ->
+                sub.lang.equals(preferredSubtitleLang, ignoreCase = true) ||
+                    sub.lang.startsWith(preferredSubtitleLang.take(2), ignoreCase = true)
+            }?.url
+        }
+        mutableStateOf(defaultMatch)
+    }
+    var resumeOnReloadMs by remember(streamUrl) { mutableLongStateOf(initialPositionMs) }
+
     val audioChoices = remember(currentTracks) { extractTrackChoices(currentTracks, C.TRACK_TYPE_AUDIO) }
-    val textChoices = remember(currentTracks) { extractTrackChoices(currentTracks, C.TRACK_TYPE_TEXT) }
-    val subtitlesDisabled = remember(currentTracks) {
-        textChoices.none { it.selected }
+    val embeddedTextChoices = remember(currentTracks) { extractTrackChoices(currentTracks, C.TRACK_TYPE_TEXT) }
+    val addonSubChoices = remember(subtitles, selectedAddonSubUrl, failedAddonSubUrls) {
+        subtitles.filterNot { it.url in failedAddonSubUrls }.mapIndexed { idx, sub ->
+            MediaTrackChoice(
+                id = "addon_sub_${idx}_${sub.id}",
+                label = "${sub.lang.uppercase()} • Addon (${sub.id.take(16)})",
+                addonSubUrl = sub.url,
+                selected = selectedAddonSubUrl == sub.url
+            )
+        }
+    }
+    val combinedTextChoices = remember(embeddedTextChoices, addonSubChoices) {
+        (embeddedTextChoices + addonSubChoices)
+    }
+    val subtitlesDisabled = remember(embeddedTextChoices, selectedAddonSubUrl) {
+        embeddedTextChoices.none { it.selected } && selectedAddonSubUrl == null
     }
 
     val playPauseFocusRequester = remember { FocusRequester() }
     val retryFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(exoPlayer, preferredSubtitleLang) {
+    LaunchedEffect(exoPlayer, preferredSubtitleLang, selectedAddonSubUrl) {
         val builder = exoPlayer.trackSelectionParameters.buildUpon()
-        if (preferredSubtitleLang.isBlank()) {
+        if (preferredSubtitleLang.isBlank() && selectedAddonSubUrl == null) {
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         } else {
             builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-            builder.setPreferredTextLanguage(preferredSubtitleLang)
+            if (preferredSubtitleLang.isNotBlank()) {
+                builder.setPreferredTextLanguage(preferredSubtitleLang)
+            }
         }
         exoPlayer.trackSelectionParameters = builder.build()
     }
 
-    LaunchedEffect(exoPlayer, streamUrl, initialPositionMs, subtitles) {
+    LaunchedEffect(exoPlayer, streamUrl, initialPositionMs, selectedAddonSubUrl) {
         errorMessage = null
         isBuffering = true
-        val subtitleConfigs = subtitles.mapIndexed { idx, sub ->
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-                .setMimeType(guessSubtitleMimeType(sub.url))
-                .setLanguage(sub.lang.ifBlank { "und" })
-                .setLabel("${sub.lang.uppercase()} • ${sub.id.take(18)}")
-                .setSelectionFlags(if (idx == 0 && preferredSubtitleLang.equals(sub.lang, ignoreCase = true)) C.SELECTION_FLAG_DEFAULT else 0)
-                .build()
+        val activeAddonTrack = subtitles.firstOrNull {
+            it.url == selectedAddonSubUrl && it.url !in failedAddonSubUrls
+        }
+        val subtitleConfigs = if (activeAddonTrack != null) {
+            listOf(
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(activeAddonTrack.url))
+                    .setMimeType(guessSubtitleMimeType(activeAddonTrack.url))
+                    .setLanguage(activeAddonTrack.lang.ifBlank { "und" })
+                    .setLabel("${activeAddonTrack.lang.uppercase()} • ${activeAddonTrack.id.take(18)}")
+                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                    .build()
+            )
+        } else {
+            emptyList()
         }
         val mediaItem = MediaItem.Builder()
             .setUri(streamUrl)
             .setSubtitleConfigurations(subtitleConfigs)
             .build()
         exoPlayer.setMediaItem(mediaItem)
-        if (initialPositionMs > 0L && !isLive) {
-            exoPlayer.seekTo(initialPositionMs)
+        val seekTarget = if (resumeOnReloadMs > 0L) resumeOnReloadMs else initialPositionMs
+        if (seekTarget > 0L && !isLive) {
+            exoPlayer.seekTo(seekTarget)
         }
         exoPlayer.prepare()
         exoPlayer.playWhenReady = externalPlayWhenReady ?: true
@@ -262,6 +318,7 @@ fun VyseMediaPlayerSurface(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     durationMs = exoPlayer.duration.coerceAtLeast(0L)
+                    errorMessage = null
                 }
             }
 
@@ -270,6 +327,15 @@ fun VyseMediaPlayerSurface(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val activeSub = selectedAddonSubUrl
+                if (activeSub != null) {
+                    // Fault tolerance: strip failing sidecar subtitle URL and retry video playback seamlessly
+                    resumeOnReloadMs = exoPlayer.currentPosition.coerceAtLeast(initialPositionMs)
+                    failedAddonSubUrls = failedAddonSubUrls + activeSub
+                    selectedAddonSubUrl = null
+                    subtitleNotice = "External subtitle failed to load — playing video without it"
+                    return
+                }
                 isBuffering = false
                 errorMessage = error.localizedMessage ?: "Unable to play this stream"
             }
@@ -415,6 +481,9 @@ fun VyseMediaPlayerSurface(
                 }
             },
             update = { view ->
+                if (view.player !== exoPlayer) {
+                    view.player = exoPlayer
+                }
                 view.resizeMode = resizeMode
             },
             modifier = Modifier.fillMaxSize()
@@ -428,6 +497,27 @@ fun VyseMediaPlayerSurface(
                 color = ElectricViolet,
                 strokeWidth = 3.dp
             )
+        }
+
+        if (subtitleNotice != null && errorMessage == null) {
+            LaunchedEffect(subtitleNotice) {
+                delay(3500L)
+                subtitleNotice = null
+            }
+            Surface(
+                color = AmoledElevated.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 80.dp, start = 16.dp, end = 16.dp)
+            ) {
+                Text(
+                    text = subtitleNotice.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SoftViolet,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
         }
 
         if (errorMessage != null) {
@@ -467,6 +557,17 @@ fun VyseMediaPlayerSurface(
                         Icon(Icons.Default.Refresh, contentDescription = "Retry")
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Retry", fontWeight = FontWeight.SemiBold)
+                    }
+                    if (onTryNextStream != null) {
+                        Button(
+                            onClick = onTryNextStream,
+                            colors = ButtonDefaults.buttonColors(containerColor = AmoledElevated, contentColor = SoftViolet),
+                            modifier = Modifier.tvFocusRing(RoundedCornerShape(24.dp))
+                        ) {
+                            Icon(Icons.Default.SkipNext, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(fallbackStreamLabel ?: "Next Source")
+                        }
                     }
                     if (onOpenExternal != null) {
                         Button(
@@ -552,7 +653,7 @@ fun VyseMediaPlayerSurface(
                                 )
                             }
                         }
-                        if (textChoices.isNotEmpty() || subtitles.isNotEmpty()) {
+                        if (combinedTextChoices.isNotEmpty()) {
                             IconButton(
                                 onClick = { showSubtitlePicker = true },
                                 modifier = Modifier
@@ -807,8 +908,12 @@ fun VyseMediaPlayerSurface(
                 title = "Subtitles",
                 includeOffOption = true,
                 offSelected = subtitlesDisabled,
-                choices = textChoices,
+                choices = combinedTextChoices,
                 onSelectOff = {
+                    if (selectedAddonSubUrl != null) {
+                        resumeOnReloadMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        selectedAddonSubUrl = null
+                    }
                     exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
                         .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
@@ -816,13 +921,26 @@ fun VyseMediaPlayerSurface(
                     showSubtitlePicker = false
                 },
                 onSelectChoice = { choice ->
-                    val group = currentTracks.groups.getOrNull(choice.groupIndex)
-                    if (group != null) {
+                    if (choice.addonSubUrl != null) {
+                        resumeOnReloadMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                        selectedAddonSubUrl = choice.addonSubUrl
                         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
                             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, choice.trackIndex))
                             .build()
+                    } else {
+                        if (selectedAddonSubUrl != null) {
+                            resumeOnReloadMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                            selectedAddonSubUrl = null
+                        }
+                        val group = currentTracks.groups.getOrNull(choice.groupIndex)
+                        if (group != null) {
+                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+                                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                .addOverride(TrackSelectionOverride(group.mediaTrackGroup, choice.trackIndex))
+                                .build()
+                        }
                     }
                     showSubtitlePicker = false
                 },

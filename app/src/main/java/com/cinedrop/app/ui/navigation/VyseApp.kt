@@ -328,12 +328,20 @@ fun AppNavigation() {
                                 favoritesState = favoritesState,
                                 searchQuery = searchQuery,
                                 selectedCategory = selectedCategory,
+                                watchNowBehavior = settings.resolvedWatchNowBehavior,
                                 onSearchQueryChange = viewModel::updateSearchQuery,
                                 onSubmitSearch = viewModel::submitSearch,
                                 onSelectCategory = viewModel::selectCategory,
                                 onRefreshCatalog = { viewModel.refreshRemoteCatalog() },
                                 onOpenDetail = viewModel::openDetail,
-                                onPlayMedia = { item, pos -> viewModel.playMedia(item, pos) },
+                                onPlayMedia = { item, pos ->
+                                    if (item.streamUrl.isNotBlank() || item.infoHash.isNotBlank()) {
+                                        viewModel.playMedia(item, pos)
+                                    } else {
+                                        viewModel.watchNowAutoPlay(item, pos)
+                                    }
+                                },
+                                onWatchNowAuto = { item, pos -> viewModel.watchNowAutoPlay(item, pos) },
                                 onPlayChannel = { ch -> viewModel.playChannel(ch) },
                                 onRemoveProgress = viewModel::removeWatchProgress,
                                 onToggleWatchlist = viewModel::toggleWatchlist,
@@ -437,6 +445,7 @@ fun AppNavigation() {
                                 onRemoveAddon = viewModel::removeStremioAddon,
                                 onLoadAddonDirectory = viewModel::loadAddonDirectory,
                                 onSetPreferExternalPlayer = viewModel::setPreferExternalPlayer,
+                                onSetWatchNowBehavior = viewModel::setWatchNowBehavior,
                                 onSetPreferredSubtitleLang = viewModel::setPreferredSubtitleLang,
                                 onUpdateTorrentServerUrl = viewModel::updateTorrentServerUrl,
                                 onExportBackupJson = viewModel::exportBackupJson,
@@ -501,10 +510,12 @@ fun AppNavigation() {
                 isSavedInWatchlist = isSaved,
                 isFavorite = isFavorite,
                 resumePositionMs = resumeMs,
+                watchNowBehavior = settings.resolvedWatchNowBehavior,
                 cloudPartyEnabled = cloudPartyReady,
                 onDismiss = viewModel::closeDetail,
-                onPlay = { pos -> viewModel.playMedia(detailItem, pos, forceExternal = false) },
-                onPlayExternal = { viewModel.playMedia(detailItem, 0L, forceExternal = true) },
+                onAutoPlay = { pos -> viewModel.watchNowAutoPlay(detailItem, pos, forceExternal = false) },
+                onPlayExternal = { viewModel.watchNowAutoPlay(detailItem, 0L, forceExternal = true) },
+                onChangeWatchNowBehavior = viewModel::setWatchNowBehavior,
                 onSelectEpisode = viewModel::selectDetailEpisode,
                 onSelectStreamOption = { option, forceExternal ->
                     viewModel.playStreamOption(detailItem, option, forceExternal = forceExternal)
@@ -540,6 +551,7 @@ fun AppNavigation() {
                         httpHeaders = req.httpHeaders
                     )
                 },
+                onTryNextStream = if (activePlayback.fallbackStreams.isNotEmpty()) viewModel::tryNextPlaybackSource else null,
                 onNextEpisode = if (activePlayback.nextEpisode != null) viewModel::playNextEpisode else null,
                 onHostWatchParty = { req ->
                     viewModel.closePlayer()

@@ -35,7 +35,8 @@ data class StremioCatalogDef(
     val id: String,
     val name: String,
     val supportsSearch: Boolean = false,
-    val isSearchOnly: Boolean = false
+    val isSearchOnly: Boolean = false,
+    val defaultExtraPath: String = ""
 )
 
 data class StremioResourceDef(
@@ -310,15 +311,17 @@ class StremioService(
             val cleanQuery = searchQuery.trim()
             val encodedType = encodePathPart(catalog.type)
             val encodedCatId = encodePathPart(catalog.id)
-            val path = if (cleanQuery.isNotBlank() && catalog.supportsSearch) {
-                val encoded = encodePathPart(cleanQuery)
-                if (skip > 0) {
-                    "catalog/$encodedType/$encodedCatId/search=$encoded&skip=$skip.json"
-                } else {
-                    "catalog/$encodedType/$encodedCatId/search=$encoded.json"
-                }
-            } else if (skip > 0) {
-                "catalog/$encodedType/$encodedCatId/skip=$skip.json"
+            val extraSegments = mutableListOf<String>()
+            if (cleanQuery.isNotBlank() && catalog.supportsSearch) {
+                extraSegments.add("search=${encodePathPart(cleanQuery)}")
+            } else if (catalog.defaultExtraPath.isNotBlank()) {
+                extraSegments.add(catalog.defaultExtraPath)
+            }
+            if (skip > 0) {
+                extraSegments.add("skip=$skip")
+            }
+            val path = if (extraSegments.isNotEmpty()) {
+                "catalog/$encodedType/$encodedCatId/${extraSegments.joinToString("&")}.json"
             } else {
                 "catalog/$encodedType/$encodedCatId.json"
             }
@@ -331,6 +334,7 @@ class StremioService(
             metas.mapNotNull { elem ->
                 val obj = elem as? JsonObject ?: return@mapNotNull null
                 val metaId = obj.str("id").ifBlank { return@mapNotNull null }
+                val imdbOrMetaId = obj.str("imdb_id").ifBlank { metaId }
                 val title = obj.str("name").ifBlank { return@mapNotNull null }
                 val metaType = obj.str("type").ifBlank { catalog.type }
                 val poster = obj.str("poster")
@@ -348,7 +352,7 @@ class StremioService(
 
                 val category = when (metaType.lowercase()) {
                     "series" -> MediaCategory.SERIES
-                    "tv", "channel" -> MediaCategory.LIVE_TV
+                    "tv", "channel", "channels" -> MediaCategory.LIVE_TV
                     else -> MediaCategory.MOVIE
                 }
 
@@ -370,7 +374,7 @@ class StremioService(
                     genres = genres,
                     isLive = category == MediaCategory.LIVE_TV,
                     sourceLabel = "Stremio • ${manifest.name}",
-                    imdbId = metaId,
+                    imdbId = imdbOrMetaId,
                     stremioType = metaType,
                     stremioAddonUrl = manifest.manifestUrl,
                     streams = inlineStreams
@@ -420,9 +424,27 @@ class StremioService(
                     val overview = vObj.str("overview").ifBlank { vObj.str("description") }
                     val thumbnail = vObj.str("thumbnail")
                     val released = vObj.str("released").take(10)
-                    val inlineStreams = (vObj["streams"] as? JsonArray).orEmpty().mapIndexedNotNull { idx, sElem ->
+                    val parsedInline = (vObj["streams"] as? JsonArray).orEmpty().mapIndexedNotNull { idx, sElem ->
                         parseStreamOption(addon, idx, sElem)
                     }
+                    val synthesizedYtStreams = if (parsedInline.isEmpty() && vidId.startsWith("yt_id:", ignoreCase = true)) {
+                        val ytVid = vidId.substringAfterLast(":").trim()
+                        if (ytVid.isNotBlank()) {
+                            listOf(
+                                StreamOption(
+                                    id = "${addon.id}_yt_$ytVid",
+                                    title = vidTitle,
+                                    description = "YouTube Video ($ytVid)",
+                                    kind = StreamKind.HTML_PAGE,
+                                    url = "https://www.youtube.com/embed/${encodePathPart(ytVid)}?autoplay=1&playsinline=1&rel=0",
+                                    addonName = addon.name,
+                                    addonId = addon.id,
+                                    isYoutube = true
+                                )
+                            )
+                        } else emptyList()
+                    } else emptyList()
+
                     StremioVideoItem(
                         id = vidId,
                         title = vidTitle,
@@ -431,12 +453,12 @@ class StremioService(
                         overview = overview,
                         thumbnailUrl = thumbnail,
                         released = released,
-                        streams = inlineStreams
+                        streams = parsedInline.ifEmpty { synthesizedYtStreams }
                     )
                 }
 
                 return@runCatching StremioMetaDetails(
-                    id = metaObj.str("id").ifBlank { targetId },
+                    id = metaObj.str("imdb_id").ifBlank { metaObj.str("id") }.ifBlank { targetId },
                     type = metaObj.str("type").ifBlank { type },
                     name = metaObj.str("name").ifBlank { item.title },
                     description = metaObj.str("description").ifBlank { item.description },
@@ -462,6 +484,7 @@ class StremioService(
         episodeIdOverride: String? = null
     ): String {
         if (!episodeIdOverride.isNullOrBlank()) return episodeIdOverride
+        if (targetId.startsWith("yt_id:", ignoreCase = true)) return targetId
         if (!type.equals("series", ignoreCase = true)) return targetId
         if (Regex(":\\d+:\\d+$").containsMatchIn(targetId)) return targetId
         if (targetId.startsWith("kitsu:", ignoreCase = true)) {
@@ -758,10 +781,19 @@ class StremioService(
             val type = obj.str("type")
             val id = obj.str("id")
             if (type.isBlank() || id.isBlank()) return@mapNotNull null
-            val name = obj.str("name").ifBlank { "$type • $id" }
+            val rawName = obj.str("name")
+            val name = rawName.ifBlank {
+                when (id.lowercase()) {
+                    "top" -> "Popular ${type.replaceFirstChar { it.uppercase() }}"
+                    "imdbrating" -> "Featured ${type.replaceFirstChar { it.uppercase() }}"
+                    "year" -> "New ${type.replaceFirstChar { it.uppercase() }}"
+                    else -> "${type.replaceFirstChar { it.uppercase() }} • $id"
+                }
+            }
             val extras = (obj["extra"] as? JsonArray).orEmpty()
             val extraSupported = obj["extraSupported"]?.asStringList().orEmpty()
             val extraRequired = obj["extraRequired"]?.asStringList().orEmpty()
+            val catalogGenres = obj["genres"]?.asStringList().orEmpty()
 
             val supportsSearch = extras.any { extra ->
                 (extra as? JsonObject)?.str("name").equals("search", ignoreCase = true)
@@ -773,21 +805,56 @@ class StremioService(
                     eObj["isRequired"]?.jsonPrimitive?.booleanOrNull == true
             } || extraRequired.any { it.equals("search", ignoreCase = true) }
 
-            val requiresOtherExtra = extras.any { extra ->
-                val eObj = extra as? JsonObject ?: return@any false
+            val extraOptionsByName = linkedMapOf<String, List<String>>()
+            extras.forEach { extra ->
+                val eObj = extra as? JsonObject ?: return@forEach
+                val eName = eObj.str("name")
+                val opts = eObj["options"]?.asStringList().orEmpty().filter { it.isNotBlank() }
+                if (eName.isNotBlank() && opts.isNotEmpty()) {
+                    extraOptionsByName[eName] = opts
+                }
+            }
+            if ("genre" !in extraOptionsByName && catalogGenres.isNotEmpty()) {
+                extraOptionsByName["genre"] = catalogGenres
+            }
+
+            val requiredOtherNames = linkedSetOf<String>()
+            extras.forEach { extra ->
+                val eObj = extra as? JsonObject ?: return@forEach
                 val eName = eObj.str("name")
                 val required = eObj["isRequired"]?.jsonPrimitive?.booleanOrNull == true
-                required && !eName.equals("search", ignoreCase = true)
-            } || extraRequired.any { !it.equals("search", ignoreCase = true) }
+                if (required && eName.isNotBlank() && !eName.equals("search", ignoreCase = true)) {
+                    requiredOtherNames.add(eName)
+                }
+            }
+            extraRequired.forEach { reqName ->
+                if (reqName.isNotBlank() && !reqName.equals("search", ignoreCase = true)) {
+                    requiredOtherNames.add(reqName)
+                }
+            }
 
-            if (requiresOtherExtra) return@mapNotNull null
+            val defaultExtraPairs = mutableListOf<String>()
+            var missingRequiredValue = false
+            for (reqName in requiredOtherNames) {
+                val matchedKey = extraOptionsByName.keys.firstOrNull { it.equals(reqName, ignoreCase = true) }
+                val firstOption = matchedKey?.let { extraOptionsByName[it]?.firstOrNull() }
+                if (!firstOption.isNullOrBlank()) {
+                    defaultExtraPairs.add("${encodePathPart(reqName)}=${encodePathPart(firstOption)}")
+                } else {
+                    missingRequiredValue = true
+                    break
+                }
+            }
+
+            if (missingRequiredValue) return@mapNotNull null
 
             StremioCatalogDef(
                 type = type,
                 id = id,
                 name = name,
                 supportsSearch = supportsSearch,
-                isSearchOnly = requiresSearch
+                isSearchOnly = requiresSearch,
+                defaultExtraPath = defaultExtraPairs.joinToString("&")
             )
         }
     }

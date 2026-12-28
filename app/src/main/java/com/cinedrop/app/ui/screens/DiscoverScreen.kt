@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -83,6 +84,7 @@ import com.cinedrop.app.data.model.UiState
 import com.cinedrop.app.data.model.WatchProgress
 import com.cinedrop.app.data.model.WatchlistItem
 import com.cinedrop.app.data.remote.LocalMediaRecord
+import com.cinedrop.app.data.remote.WatchNowBehavior
 import com.cinedrop.app.ui.player.formatMediaDuration
 import com.cinedrop.app.ui.theme.AmberCoral
 import com.cinedrop.app.ui.theme.AmoledBlack
@@ -111,12 +113,14 @@ fun DiscoverScreen(
     favoritesState: UiState<List<LocalMediaRecord>>,
     searchQuery: String,
     selectedCategory: MediaCategory?,
+    watchNowBehavior: WatchNowBehavior = WatchNowBehavior.ASK,
     onSearchQueryChange: (String) -> Unit,
     onSubmitSearch: () -> Unit,
     onSelectCategory: (MediaCategory?) -> Unit,
     onRefreshCatalog: () -> Unit,
     onOpenDetail: (MediaItemUi) -> Unit,
     onPlayMedia: (MediaItemUi, Long) -> Unit,
+    onWatchNowAuto: (MediaItemUi, Long) -> Unit = onPlayMedia,
     onPlayChannel: (M3uChannel) -> Unit,
     onRemoveProgress: (String) -> Unit,
     onToggleWatchlist: (MediaItemUi, Boolean) -> Unit,
@@ -134,6 +138,72 @@ fun DiscoverScreen(
     val progressList = (watchProgressState as? UiState.Success)?.data.orEmpty()
 
     var selectedAddonFilter by remember { mutableStateOf<String?>(null) }
+    var heroWatchChoiceItem by remember { mutableStateOf<MediaItemUi?>(null) }
+
+    val heroChoice = heroWatchChoiceItem
+    if (heroChoice != null) {
+        AlertDialog(
+            onDismissRequest = { heroWatchChoiceItem = null },
+            containerColor = AmoledSurface,
+            titleContentColor = Color.White,
+            textContentColor = TextSecondary,
+            title = { Text("Watch Now • ${heroChoice.title}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Pick how you want to start playback:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Surface(
+                        color = AmoledElevated,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, ElectricViolet.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                            .tvFocusableCard(
+                                shape = RoundedCornerShape(14.dp),
+                                onClick = {
+                                    heroWatchChoiceItem = null
+                                    onWatchNowAuto(heroChoice, 0L)
+                                }
+                            )
+                            .testTag("hero_watch_auto")
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Auto Play (Best Source)", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("Resolves top playable stream automatically with fallback", style = MaterialTheme.typography.bodySmall, color = SoftViolet)
+                        }
+                    }
+                    Surface(
+                        color = AmoledElevated,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, AmoledCardBorder, RoundedCornerShape(14.dp))
+                            .tvFocusableCard(
+                                shape = RoundedCornerShape(14.dp),
+                                onClick = {
+                                    heroWatchChoiceItem = null
+                                    onOpenDetail(heroChoice)
+                                }
+                            )
+                            .testTag("hero_watch_manual")
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Manual Play (Choose Source)", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("Open details to inspect addons and pick a stream manually", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { heroWatchChoiceItem = null }) {
+                    Text("Close", color = TextSecondary)
+                }
+            }
+        )
+    }
 
     val addonNames = remember(stremioCatalogShelves) {
         stremioCatalogShelves.map { it.addonName }.distinct()
@@ -302,6 +372,7 @@ fun DiscoverScreen(
                         null to "All",
                         MediaCategory.MOVIE to "Movies",
                         MediaCategory.SERIES to "Series",
+                        MediaCategory.LIVE_TV to "Live TV",
                         MediaCategory.TORRENT to "Torrents",
                         MediaCategory.HTML_STREAM to "HTML Streams"
                     )
@@ -332,7 +403,16 @@ fun DiscoverScreen(
         // Featured Hero Pager (hidden during search so results appear right at the top)
         if (searchQuery.isBlank() && (selectedCategory == null || selectedCategory == MediaCategory.MOVIE)) {
             item {
-                val heroItems = openCinema.take(4)
+                val heroItems = remember(stremioCatalogShelves, openCinema) {
+                    val featuredStremio = stremioCatalogShelves
+                        .flatMap { it.items }
+                        .filter { it.bannerUrl.isNotBlank() || it.posterUrl.isNotBlank() }
+                        .distinctBy { it.id }
+                        .take(3)
+                    (featuredStremio + openCinema)
+                        .distinctBy { it.id }
+                        .take(5)
+                }
                 val pagerState = rememberPagerState(pageCount = { heroItems.size })
                 Column {
                     HorizontalPager(
@@ -347,7 +427,13 @@ fun DiscoverScreen(
                             item = film,
                             isSaved = isSaved,
                             isFavorite = isFav,
-                            onPlay = { onPlayMedia(film, 0L) },
+                            onPlay = {
+                                when (watchNowBehavior) {
+                                    WatchNowBehavior.ASK -> heroWatchChoiceItem = film
+                                    WatchNowBehavior.AUTO_PLAY -> onWatchNowAuto(film, 0L)
+                                    WatchNowBehavior.MANUAL_SELECT -> onOpenDetail(film)
+                                }
+                            },
                             onDetails = { onOpenDetail(film) },
                             onToggleWatchlist = { onToggleWatchlist(film, isSaved) },
                             onToggleFavorite = { onToggleFavorite(film, isFav) }
@@ -464,11 +550,19 @@ fun DiscoverScreen(
         }
 
         // Stremio Addon Catalogs Header & Addon Filter Chips
-        if (selectedCategory == null || selectedCategory == MediaCategory.MOVIE || selectedCategory == MediaCategory.SERIES) {
+        if (selectedCategory == null ||
+            selectedCategory == MediaCategory.MOVIE ||
+            selectedCategory == MediaCategory.SERIES ||
+            selectedCategory == MediaCategory.LIVE_TV
+        ) {
             item {
                 Column {
                     SectionHeader(
-                        title = if (selectedCategory == MediaCategory.SERIES) "Stremio Series Catalogs" else "Stremio Addon Catalogs",
+                        title = when (selectedCategory) {
+                            MediaCategory.SERIES -> "Stremio Series Catalogs"
+                            MediaCategory.LIVE_TV -> "Stremio Channel & Live Catalogs"
+                            else -> "Stremio Addon Catalogs"
+                        },
                         badge = "${addonNames.size} ADDON${if (addonNames.size == 1) "" else "S"}",
                         horizontalInset = horizontalInset
                     )
@@ -498,7 +592,7 @@ fun DiscoverScreen(
                                     modifier = Modifier.tvFocusRing(RoundedCornerShape(10.dp))
                                 )
                             }
-                            items(addonNames) { addonName ->
+                            items(addonNames, key = { "addon_filter_$it" }) { addonName ->
                                 val selected = selectedAddonFilter == addonName
                                 FilterChip(
                                     selected = selected,
@@ -523,45 +617,93 @@ fun DiscoverScreen(
                 }
             }
 
+            val visibleShelves = stremioCatalogShelves
+                .filter { selectedAddonFilter == null || it.addonName == selectedAddonFilter }
+                .mapNotNull { shelf ->
+                    val filtered = if (selectedCategory == null) {
+                        shelf.items
+                    } else {
+                        shelf.items.filter { it.category == selectedCategory }
+                    }.distinctBy { it.id }
+                    if (filtered.isEmpty()) null else shelf.copy(items = filtered)
+                }
+
+            if (visibleShelves.isNotEmpty()) {
+                items(visibleShelves, key = { it.key }) { shelf ->
+                    Column {
+                        SectionHeader(
+                            title = "${shelf.addonName} • ${shelf.catalogName}",
+                            badge = shelf.catalogType.uppercase(),
+                            horizontalInset = horizontalInset
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = horizontalInset),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(shelf.items, key = { "${shelf.key}_${it.id}" }) { meta ->
+                                PosterMediaCard(
+                                    item = meta,
+                                    onClick = { onOpenDetail(meta) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             when (stremioCatalogState) {
                 is UiState.Loading -> item { LoadingShelfPlaceholder() }
                 is UiState.Error -> item {
                     ErrorShelfNotice(stremioCatalogState.message, horizontalInset, onRefreshCatalog)
                 }
                 is UiState.Success -> {
-                    val visibleShelves = stremioCatalogShelves
-                        .filter { selectedAddonFilter == null || it.addonName == selectedAddonFilter }
-                        .mapNotNull { shelf ->
-                            val items = if (selectedCategory == null) {
-                                shelf.items
-                            } else {
-                                shelf.items.filter { it.category == selectedCategory }
-                            }
-                            if (items.isEmpty()) null else shelf.copy(items = items)
-                        }
-
-                    if (visibleShelves.isEmpty()) {
+                    if (visibleShelves.isEmpty() && selectedCategory != MediaCategory.LIVE_TV) {
                         item {
                             EmptySectionNotice("No Stremio catalog items match this filter. Import or enable catalog addons in Addons.", horizontalInset)
                         }
-                    } else {
-                        items(visibleShelves, key = { it.key }) { shelf ->
-                            Column {
-                                SectionHeader(
-                                    title = "${shelf.addonName} • ${shelf.catalogName}",
-                                    badge = shelf.catalogType.uppercase(),
-                                    horizontalInset = horizontalInset
-                                )
-                                Spacer(modifier = Modifier.height(10.dp))
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = horizontalInset),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    items(shelf.items, key = { "${shelf.key}_${it.id}" }) { meta ->
-                                        PosterMediaCard(
-                                            item = meta,
-                                            onClick = { onOpenDetail(meta) }
-                                        )
+                    }
+                }
+            }
+        }
+
+        // Live TV & Channels Shelf
+        if (searchQuery.isBlank() && (selectedCategory == null || selectedCategory == MediaCategory.LIVE_TV)) {
+            if (liveChannels.isNotEmpty() || selectedCategory == MediaCategory.LIVE_TV) {
+                item {
+                    Column {
+                        SectionHeader(
+                            title = "Live TV & Radio Channels",
+                            badge = "${liveChannels.size} LIVE",
+                            horizontalInset = horizontalInset
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        if (liveChannels.isEmpty()) {
+                            EmptySectionNotice("No Live TV channels available. Import an M3U playlist or channel addon in Addons.", horizontalInset)
+                        } else {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = horizontalInset),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                items(liveChannels.distinctBy { it.id }, key = { "home_ch_${it.id}" }) { ch ->
+                                    Surface(
+                                        color = AmoledSurface,
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier
+                                            .width(220.dp)
+                                            .tvFocusableCard(shape = RoundedCornerShape(14.dp), onClick = { onPlayChannel(ch) })
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.Default.LiveTv, contentDescription = null, tint = SoftViolet)
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(ch.name, style = MaterialTheme.typography.titleSmall, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(ch.group, style = MaterialTheme.typography.labelSmall, color = TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -733,7 +875,7 @@ private fun HeroShowcaseCard(
                 ) {
                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Play Now", fontWeight = FontWeight.Bold)
+                    Text("Watch Now", fontWeight = FontWeight.Bold)
                 }
                 IconButton(
                     onClick = onToggleFavorite,

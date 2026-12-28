@@ -71,6 +71,7 @@ fun PlayerScreen(
     onClose: () -> Unit,
     onSwitchHtmlToNative: (title: String, streamUrl: String) -> Unit,
     onOpenExternal: (PlaybackRequest) -> Unit,
+    onTryNextStream: (() -> Unit)? = null,
     onNextEpisode: (() -> Unit)? = null,
     onHostWatchParty: (PlaybackRequest) -> Unit,
     onSaveProgress: (Long, Long) -> Unit
@@ -108,6 +109,12 @@ fun PlayerScreen(
     }
 
     val nextEpCallback = if (request.nextEpisode != null && onNextEpisode != null) onNextEpisode else null
+    val fallbackStreamLabel = remember(request.fallbackStreams) {
+        request.fallbackStreams.firstOrNull()?.let { stream ->
+            listOf(stream.addonName, stream.title).filter { it.isNotBlank() }.joinToString(" • ").ifBlank { "Next source" }
+        }
+    }
+    val tryNextCallback = if (request.fallbackStreams.isNotEmpty() && onTryNextStream != null) onTryNextStream else null
 
     if (isTv) {
         Box(
@@ -124,8 +131,10 @@ fun PlayerScreen(
                 subtitles = request.subtitles,
                 preferredSubtitleLang = preferredSubtitleLang,
                 isFullscreen = true,
+                fallbackStreamLabel = fallbackStreamLabel,
                 onToggleFullscreen = null,
                 onOpenExternal = { onOpenExternal(request) },
+                onTryNextStream = tryNextCallback,
                 onNextEpisode = nextEpCallback,
                 onProgressTick = onSaveProgress,
                 modifier = Modifier.fillMaxSize()
@@ -208,11 +217,13 @@ fun PlayerScreen(
             subtitles = request.subtitles,
             preferredSubtitleLang = preferredSubtitleLang,
             isFullscreen = isFullscreen,
+            fallbackStreamLabel = fallbackStreamLabel,
             onToggleFullscreen = {
                 isFullscreen = !isFullscreen
                 context.findActivity()?.setLandscapeFullscreen(isFullscreen)
             },
             onOpenExternal = { onOpenExternal(request) },
+            onTryNextStream = tryNextCallback,
             onNextEpisode = nextEpCallback,
             onProgressTick = onSaveProgress,
             modifier = if (isFullscreen) {
@@ -297,6 +308,27 @@ fun PlayerScreen(
                                     Icon(Icons.Default.SkipNext, contentDescription = null)
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text("Next Episode: ${request.nextEpisode?.title.orEmpty()}", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                            if (tryNextCallback != null) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                OutlinedButton(
+                                    onClick = tryNextCallback,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .tvFocusRing(RoundedCornerShape(12.dp))
+                                        .testTag("player_try_next_source_button")
+                                ) {
+                                    Icon(Icons.Default.SkipNext, contentDescription = null, tint = SoftViolet)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "Switch Source (${request.fallbackStreams.size} left): ${fallbackStreamLabel.orEmpty()}",
+                                        color = SoftViolet,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                             if (cloudPartyEnabled && request.streamKind != StreamKind.TORRENT) {

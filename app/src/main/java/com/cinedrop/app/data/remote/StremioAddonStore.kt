@@ -23,21 +23,35 @@ data class StremioMediaHint(
 interface StremioAddonStorage {
     fun hasSeededDefaults(): Boolean
     fun markDefaultsSeeded()
+    fun seedVersion(): Int = if (hasSeededDefaults()) LATEST_SEED_VERSION else 0
+    fun markSeedVersion(version: Int) {
+        if (version > 0) markDefaultsSeeded()
+    }
     fun loadAddons(): List<SavedStremioAddonRecord>
     fun saveAddons(records: List<SavedStremioAddonRecord>)
     fun saveMediaHint(hint: StremioMediaHint)
     fun getMediaHint(mediaId: String): StremioMediaHint?
+
+    companion object {
+        const val LATEST_SEED_VERSION = 2
+    }
 }
 
 class InMemoryStremioAddonStore : StremioAddonStorage {
-    private var seeded = false
+    private var version = 0
     private val addons = mutableListOf<SavedStremioAddonRecord>()
     private val hints = mutableMapOf<String, StremioMediaHint>()
 
-    override fun hasSeededDefaults(): Boolean = seeded
+    override fun hasSeededDefaults(): Boolean = version > 0
 
     override fun markDefaultsSeeded() {
-        seeded = true
+        version = StremioAddonStorage.LATEST_SEED_VERSION
+    }
+
+    override fun seedVersion(): Int = version
+
+    override fun markSeedVersion(version: Int) {
+        this.version = version
     }
 
     override fun loadAddons(): List<SavedStremioAddonRecord> = addons.toList()
@@ -67,7 +81,23 @@ class SharedPreferencesStremioAddonStore(
     override fun hasSeededDefaults(): Boolean = prefs.getBoolean(KEY_SEEDED, false)
 
     override fun markDefaultsSeeded() {
-        prefs.edit().putBoolean(KEY_SEEDED, true).apply()
+        prefs.edit()
+            .putBoolean(KEY_SEEDED, true)
+            .putInt(KEY_SEED_VERSION, StremioAddonStorage.LATEST_SEED_VERSION)
+            .apply()
+    }
+
+    override fun seedVersion(): Int {
+        val explicit = prefs.getInt(KEY_SEED_VERSION, -1)
+        if (explicit >= 0) return explicit
+        return if (prefs.getBoolean(KEY_SEEDED, false)) 1 else 0
+    }
+
+    override fun markSeedVersion(version: Int) {
+        prefs.edit()
+            .putBoolean(KEY_SEEDED, version > 0)
+            .putInt(KEY_SEED_VERSION, version)
+            .apply()
     }
 
     override fun loadAddons(): List<SavedStremioAddonRecord> {
@@ -86,7 +116,6 @@ class SharedPreferencesStremioAddonStore(
     override fun saveMediaHint(hint: StremioMediaHint) {
         val current = loadAllHints().toMutableMap()
         current[hint.mediaId] = hint
-        // Keep bounded cache of recent media hints
         val trimmed = if (current.size > 200) {
             current.entries.toList().takeLast(200).associate { it.key to it.value }
         } else {
@@ -107,6 +136,7 @@ class SharedPreferencesStremioAddonStore(
 
     private companion object {
         const val KEY_SEEDED = "defaults_seeded"
+        const val KEY_SEED_VERSION = "defaults_seed_version"
         const val KEY_ADDONS = "saved_stremio_addons"
         const val KEY_HINTS = "stremio_media_hints"
     }

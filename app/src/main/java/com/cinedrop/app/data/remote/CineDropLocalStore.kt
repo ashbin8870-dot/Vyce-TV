@@ -106,12 +106,27 @@ data class LocalSourceRecord(
     )
 }
 
+enum class WatchNowBehavior(val label: String) {
+    ASK("Ask (Auto / Manual)"),
+    AUTO_PLAY("Auto Play"),
+    MANUAL_SELECT("Manual Source Picker");
+
+    companion object {
+        fun fromRaw(raw: String?): WatchNowBehavior =
+            entries.firstOrNull { it.name == raw } ?: ASK
+    }
+}
+
 @Serializable
 data class CineDropSettings(
     val preferExternalPlayer: Boolean = false,
     val preferredSubtitleLang: String = "eng",
-    val torrentServerUrl: String = ""
-)
+    val torrentServerUrl: String = "",
+    val watchNowBehavior: String = WatchNowBehavior.ASK.name
+) {
+    val resolvedWatchNowBehavior: WatchNowBehavior
+        get() = WatchNowBehavior.fromRaw(watchNowBehavior)
+}
 
 @Serializable
 data class CineDropBackupPayload(
@@ -161,6 +176,8 @@ class InMemoryCineDropStore : CineDropLocalStorage {
 
     override fun hasSeededDefaults(): Boolean = addonDelegate.hasSeededDefaults()
     override fun markDefaultsSeeded() = addonDelegate.markDefaultsSeeded()
+    override fun seedVersion(): Int = addonDelegate.seedVersion()
+    override fun markSeedVersion(version: Int) = addonDelegate.markSeedVersion(version)
     override fun loadAddons(): List<SavedStremioAddonRecord> = addonDelegate.loadAddons()
     override fun saveAddons(records: List<SavedStremioAddonRecord>) = addonDelegate.saveAddons(records)
     override fun saveMediaHint(hint: StremioMediaHint) = addonDelegate.saveMediaHint(hint)
@@ -246,6 +263,8 @@ class SharedPreferencesCineDropStore(
 
     override fun hasSeededDefaults(): Boolean = addonDelegate.hasSeededDefaults()
     override fun markDefaultsSeeded() = addonDelegate.markDefaultsSeeded()
+    override fun seedVersion(): Int = addonDelegate.seedVersion()
+    override fun markSeedVersion(version: Int) = addonDelegate.markSeedVersion(version)
     override fun loadAddons(): List<SavedStremioAddonRecord> = addonDelegate.loadAddons()
     override fun saveAddons(records: List<SavedStremioAddonRecord>) = addonDelegate.saveAddons(records)
     override fun saveMediaHint(hint: StremioMediaHint) = addonDelegate.saveMediaHint(hint)

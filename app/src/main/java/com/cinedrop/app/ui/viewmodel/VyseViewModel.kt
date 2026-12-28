@@ -31,12 +31,14 @@ import com.cinedrop.app.data.remote.M3uParser
 import com.cinedrop.app.data.remote.MagnetParser
 import com.cinedrop.app.data.remote.SavedStremioAddonRecord
 import com.cinedrop.app.data.remote.StremioAddonCatalogEntry
+import com.cinedrop.app.data.remote.StremioAddonStorage
 import com.cinedrop.app.data.remote.StremioAddonStreamResult
 import com.cinedrop.app.data.remote.StremioManifest
 import com.cinedrop.app.data.remote.StremioMediaHint
 import com.cinedrop.app.data.remote.StremioService
 import com.cinedrop.app.data.remote.TorrentSessionStatus
 import com.cinedrop.app.data.remote.TorrentStreamEngine
+import com.cinedrop.app.data.remote.WatchNowBehavior
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -44,6 +46,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -74,7 +78,8 @@ data class PlaybackRequest(
     val stremioAddonUrl: String = "",
     val episodeId: String = "",
     val nextEpisode: StremioVideoItem? = null,
-    val sourceItem: MediaItemUi? = null
+    val sourceItem: MediaItemUi? = null,
+    val fallbackStreams: List<StreamOption> = emptyList()
 )
 
 data class ExternalPlayerRequest(
@@ -118,6 +123,8 @@ class VyseViewModel(
         const val TAG = "CineDropVM"
         const val STOP_TIMEOUT_MS = 5000L
         const val DEFAULT_CINEMETA_URL = "https://v3-cinemeta.strem.io/manifest.json"
+        const val DEFAULT_PUBLIC_DOMAIN_URL = "https://caching.stremio.net/publicdomainmovies.now.sh/manifest.json"
+        const val DEFAULT_OPENSUBTITLES_URL = "https://opensubtitles-v3.strem.io/manifest.json"
         const val MAX_FIRESTORE_SOURCE_URL_LEN = 1000
     }
 
@@ -250,6 +257,7 @@ class VyseViewModel(
     private val knownRemoteSourceUrls = mutableSetOf<String>()
     private var catalogRefreshJob: Job? = null
     private var detailResolutionJob: Job? = null
+    private var autoPlayJob: Job? = null
 
     init {
         if (_settings.value.torrentServerUrl.isNotBlank()) {
@@ -298,17 +306,20 @@ class VyseViewModel(
     private suspend fun loadDefaultAndSavedAddons() {
         _stremioCatalogState.value = UiState.Loading
         val savedRecords = localStore.loadAddons().toMutableList()
-        if (!localStore.hasSeededDefaults() && savedRecords.none { it.manifestUrl == DEFAULT_CINEMETA_URL }) {
-            savedRecords.add(
-                0,
-                SavedStremioAddonRecord(
-                    manifestUrl = DEFAULT_CINEMETA_URL,
-                    name = "Cinemeta",
-                    enabled = true
-                )
+        val seedVer = localStore.seedVersion()
+        if (seedVer < StremioAddonStorage.LATEST_SEED_VERSION) {
+            val defaultEntries = listOf(
+                SavedStremioAddonRecord(manifestUrl = DEFAULT_CINEMETA_URL, name = "Cinemeta", enabled = true),
+                SavedStremioAddonRecord(manifestUrl = DEFAULT_PUBLIC_DOMAIN_URL, name = "Public Domain Movies", enabled = true),
+                SavedStremioAddonRecord(manifestUrl = DEFAULT_OPENSUBTITLES_URL, name = "OpenSubtitles v3", enabled = true)
             )
+            defaultEntries.forEach { def ->
+                if (savedRecords.none { it.manifestUrl == def.manifestUrl }) {
+                    savedRecords.add(def)
+                }
+            }
             localStore.saveAddons(savedRecords)
-            localStore.markDefaultsSeeded()
+            localStore.markSeedVersion(StremioAddonStorage.LATEST_SEED_VERSION)
         }
 
         if (savedRecords.isEmpty()) {
@@ -325,7 +336,9 @@ class VyseViewModel(
                 name = rec.name.ifBlank { rec.manifestUrl },
                 enabled = rec.enabled,
                 isLoading = rec.enabled,
-                isBuiltInDefault = rec.manifestUrl == DEFAULT_CINEMETA_URL
+                isBuiltInDefault = rec.manifestUrl == DEFAULT_CINEMETA_URL ||
+                    rec.manifestUrl == DEFAULT_PUBLIC_DOMAIN_URL ||
+                    rec.manifestUrl == DEFAULT_OPENSUBTITLES_URL
             )
         }
 
@@ -464,31 +477,49 @@ class VyseViewModel(
     fun refreshRemoteCatalog(query: String = _searchQuery.value) {
         catalogRefreshJob?.cancel()
         catalogRefreshJob = viewModelScope.launch {
+            val missingManifestUrls = _installedAddons.value
+                .filter { it.enabled && it.manifest == null }
+                .map { it.manifestUrl }
+            if (missingManifestUrls.isNotEmpty()) {
+                coroutineScope {
+                    missingManifestUrls.map { url ->
+                        async { fetchAndUpdateInstalledAddon(url) }
+                    }.awaitAll()
+                }
+            }
+
             val addons = _stremioAddons.value
             if (addons.isEmpty()) {
-                val hasInstalledOrLoading = _installedAddons.value.any { it.enabled && it.isLoading }
-                if (!hasInstalledOrLoading) {
-                    _stremioCatalogShelves.value = emptyList()
-                    _stremioCatalogState.value = UiState.Success(emptyList())
-                }
+                _stremioCatalogShelves.value = emptyList()
+                _stremioCatalogState.value = UiState.Success(emptyList())
                 return@launch
             }
 
-            _stremioCatalogState.value = UiState.Loading
-            val shelves = mutableListOf<StremioCatalogShelf>()
-            var lastError: String? = null
+            if (_stremioCatalogShelves.value.isEmpty() || query.isNotBlank()) {
+                _stremioCatalogState.value = UiState.Loading
+            }
 
             val tasks = addons.flatMap { addon ->
                 val catalogsToQuery = if (query.isNotBlank()) {
-                    addon.catalogs.filter { it.supportsSearch }.ifEmpty { addon.catalogs.take(1) }
+                    addon.catalogs.filter { it.supportsSearch }.ifEmpty { addon.catalogs.take(2) }
                 } else {
-                    addon.catalogs.filterNot { it.isSearchOnly }.take(4)
+                    addon.catalogs.filterNot { it.isSearchOnly }
                 }
                 catalogsToQuery.map { catalog -> addon to catalog }
             }
 
-            val results = coroutineScope {
-                tasks.map { (addon, catalog) ->
+            if (tasks.isEmpty()) {
+                _stremioCatalogShelves.value = emptyList()
+                _stremioCatalogState.value = UiState.Success(emptyList())
+                return@launch
+            }
+
+            val mutex = Mutex()
+            val orderedResults = arrayOfNulls<StremioCatalogShelf>(tasks.size)
+            var lastError: String? = null
+
+            coroutineScope {
+                tasks.mapIndexed { idx, (addon, catalog) ->
                     async {
                         val res = if (query.isNotBlank() && !catalog.supportsSearch) {
                             stremioService.fetchCatalog(addon, catalog, "").map { items ->
@@ -500,36 +531,38 @@ class VyseViewModel(
                         } else {
                             stremioService.fetchCatalog(addon, catalog, query)
                         }
-                        Triple(addon, catalog, res)
+                        res.onSuccess { items ->
+                            val cleanItems = items.distinctBy { it.id }.take(50)
+                            if (cleanItems.isNotEmpty()) {
+                                val shelf = StremioCatalogShelf(
+                                    key = "${addon.manifestUrl}_${catalog.type}_${catalog.id}_${catalog.name}_$idx",
+                                    addonName = addon.name,
+                                    addonManifestUrl = addon.manifestUrl,
+                                    catalogName = catalog.name,
+                                    catalogType = catalog.type,
+                                    items = cleanItems
+                                )
+                                mutex.withLock {
+                                    orderedResults[idx] = shelf
+                                    val snapshot = orderedResults.filterNotNull()
+                                    _stremioCatalogShelves.value = snapshot
+                                    _stremioCatalogState.value = UiState.Success(snapshot.flatMap { it.items }.distinctBy { it.id })
+                                }
+                            }
+                        }.onFailure { err ->
+                            mutex.withLock { lastError = err.message }
+                        }
                     }
                 }.awaitAll()
             }
 
-            for ((addon, catalog, res) in results) {
-                res.onSuccess { items ->
-                    if (items.isNotEmpty()) {
-                        shelves.add(
-                            StremioCatalogShelf(
-                                key = "${addon.manifestUrl}_${catalog.type}_${catalog.id}",
-                                addonName = addon.name,
-                                addonManifestUrl = addon.manifestUrl,
-                                catalogName = catalog.name,
-                                catalogType = catalog.type,
-                                items = items.take(30)
-                            )
-                        )
-                    }
-                }.onFailure { err ->
-                    lastError = err.message
-                }
-            }
-
-            _stremioCatalogShelves.value = shelves
-            val combined = shelves.flatMap { it.items }.distinctBy { it.id }
+            val finalShelves = orderedResults.filterNotNull()
+            _stremioCatalogShelves.value = finalShelves
+            val combined = finalShelves.flatMap { it.items }.distinctBy { it.id }
             if (combined.isNotEmpty()) {
-                _stremioCatalogState.value = UiState.Success(combined.take(120))
-            } else if (lastError != null && shelves.isEmpty()) {
-                _stremioCatalogState.value = UiState.Error(lastError)
+                _stremioCatalogState.value = UiState.Success(combined)
+            } else if (lastError != null && finalShelves.isEmpty()) {
+                _stremioCatalogState.value = UiState.Error(lastError!!)
             } else {
                 _stremioCatalogState.value = UiState.Success(emptyList())
             }
@@ -765,6 +798,13 @@ class VyseViewModel(
         }
     }
 
+    fun setWatchNowBehavior(behavior: WatchNowBehavior) {
+        val updated = _settings.value.copy(watchNowBehavior = behavior.name)
+        localStore.saveSettings(updated)
+        _settings.value = updated
+        _statusMessage.value = "Watch Now mode: ${behavior.label}"
+    }
+
     fun setPreferredSubtitleLang(lang: String) {
         val updated = _settings.value.copy(preferredSubtitleLang = lang)
         localStore.saveSettings(updated)
@@ -903,17 +943,30 @@ class VyseViewModel(
                 resolveStreamsInCurrentScope(item, episodeIdOverride, emptyList())
                 val meta = metaDeferred.await()
                 _detailMetaState.value = UiState.Success(meta)
+                val effectiveItem = if (meta != null && meta.id.startsWith("tt", true) && !item.imdbId.startsWith("tt", true)) {
+                    val updated = item.copy(imdbId = meta.id)
+                    saveMediaLookupHint(updated)
+                    if (_selectedDetail.value?.id == updated.id) _selectedDetail.value = updated
+                    updated
+                } else item
+
                 if (meta != null && meta.videos.isNotEmpty() && _selectedEpisodeId.value == null) {
                     val firstVideo = meta.videos.first()
                     _selectedEpisodeId.value = firstVideo.id
-                    if (firstVideo.streams.isNotEmpty()) {
-                        resolveStreamsInCurrentScope(item, firstVideo.id, firstVideo.streams)
-                    }
+                    resolveStreamsInCurrentScope(effectiveItem, firstVideo.id, firstVideo.streams)
+                } else if (effectiveItem.imdbId != item.imdbId) {
+                    resolveStreamsInCurrentScope(effectiveItem, episodeIdOverride, emptyList())
                 }
             } else {
                 _detailStreamsState.value = UiState.Loading
                 val meta = metaDeferred.await()
                 _detailMetaState.value = UiState.Success(meta)
+                val effectiveItem = if (meta != null && meta.id.startsWith("tt", true) && !item.imdbId.startsWith("tt", true)) {
+                    val updated = item.copy(imdbId = meta.id)
+                    saveMediaLookupHint(updated)
+                    if (_selectedDetail.value?.id == updated.id) _selectedDetail.value = updated
+                    updated
+                } else item
                 val initialVideo = if (episodeIdOverride != null) {
                     meta?.videos?.firstOrNull { it.id == episodeIdOverride }
                 } else {
@@ -921,7 +974,7 @@ class VyseViewModel(
                 }
                 val chosenEpisodeId = episodeIdOverride ?: initialVideo?.id
                 _selectedEpisodeId.value = chosenEpisodeId
-                resolveStreamsInCurrentScope(item, chosenEpisodeId, initialVideo?.streams.orEmpty())
+                resolveStreamsInCurrentScope(effectiveItem, chosenEpisodeId, initialVideo?.streams.orEmpty())
             }
         }
     }
@@ -942,27 +995,7 @@ class VyseViewModel(
         episodeIdOverride: String?,
         episodeInlineStreams: List<StreamOption>
     ) {
-        val baseOptions = buildList {
-            if (item.streamUrl.isNotBlank()) {
-                add(
-                    StreamOption(
-                        id = "${item.id}_primary",
-                        title = item.sourceLabel.ifBlank { "Primary Stream" },
-                        description = item.subtitle.ifBlank { item.durationLabel },
-                        kind = item.streamKind,
-                        url = item.streamUrl,
-                        infoHash = item.infoHash,
-                        fileIdx = item.fileIdx,
-                        trackers = item.trackers,
-                        addonName = item.sourceLabel.ifBlank { "CineDrop" },
-                        requestHeaders = item.requestHeaders,
-                        subtitles = item.subtitles
-                    )
-                )
-            }
-            addAll(item.streams)
-            addAll(episodeInlineStreams)
-        }
+        val baseOptions = buildBaseStreamOptions(item, episodeInlineStreams)
 
         val activeAddons = _stremioAddons.value
         val targetId = item.imdbId.ifBlank { item.id }
@@ -977,7 +1010,7 @@ class VyseViewModel(
         if (!hasStreamAddons) {
             _detailAddonResults.value = emptyList()
             _detailStreamsState.value = UiState.Success(baseOptions.distinctBy { it.id })
-            if (activeAddons.any { it.supportsResource("subtitles", type, targetId) }) {
+            if (activeAddons.any { it.supportsResource("subtitles", type, targetId) || it.supportsResource("subtitles", type, queryId) }) {
                 _detailSubtitles.value = (item.subtitles + stremioService.fetchSubtitlesForMedia(activeAddons, item, episodeIdOverride))
                     .distinctBy { it.url }
             }
@@ -1004,6 +1037,153 @@ class VyseViewModel(
             val combinedStreams = (baseOptions + resolution?.streams.orEmpty()).distinctBy { it.id }
             _detailStreamsState.value = UiState.Success(combinedStreams)
         }
+    }
+
+    private fun buildBaseStreamOptions(
+        item: MediaItemUi,
+        episodeInlineStreams: List<StreamOption> = emptyList()
+    ): List<StreamOption> = buildList {
+        if (item.streamUrl.isNotBlank() || item.infoHash.isNotBlank()) {
+            add(
+                StreamOption(
+                    id = "${item.id}_primary",
+                    title = item.sourceLabel.ifBlank { "Primary Stream" },
+                    description = item.subtitle.ifBlank { item.durationLabel },
+                    kind = item.streamKind,
+                    url = item.streamUrl,
+                    infoHash = item.infoHash,
+                    fileIdx = item.fileIdx,
+                    trackers = item.trackers,
+                    addonName = item.sourceLabel.ifBlank { "CineDrop" },
+                    requestHeaders = item.requestHeaders,
+                    subtitles = item.subtitles
+                )
+            )
+        }
+        addAll(item.streams)
+        addAll(episodeInlineStreams)
+    }
+
+    fun rankStreamsForAutoPlay(options: List<StreamOption>): List<StreamOption> =
+        options.sortedBy { opt ->
+            when {
+                opt.kind == StreamKind.DIRECT_VIDEO && !opt.notWebReady -> 0
+                opt.kind == StreamKind.TORRENT -> 1
+                opt.kind == StreamKind.HTML_PAGE -> 2
+                else -> 3
+            }
+        }
+
+    fun watchNowAutoPlay(
+        item: MediaItemUi,
+        startPositionMs: Long = 0L,
+        forceExternal: Boolean = false
+    ) {
+        val enriched = enrichMediaItemWithHints(item)
+        saveMediaLookupHint(enriched)
+        autoPlayJob?.cancel()
+        autoPlayJob = viewModelScope.launch {
+            val isActiveDetail = _selectedDetail.value?.id == enriched.id
+            if (isActiveDetail) {
+                detailResolutionJob?.join()
+                val loadedStreams = (_detailStreamsState.value as? UiState.Success)?.data.orEmpty()
+                val ranked = rankStreamsForAutoPlay(loadedStreams)
+                val best = ranked.firstOrNull()
+                if (best != null) {
+                    playStreamOption(
+                        item = _selectedDetail.value ?: enriched,
+                        option = best,
+                        forceExternal = forceExternal,
+                        startPositionMs = startPositionMs,
+                        fallbackStreams = ranked.drop(1)
+                    )
+                    return@launch
+                }
+            }
+
+            if (enriched.streamUrl.isNotBlank() || enriched.infoHash.isNotBlank()) {
+                val inlineOptions = rankStreamsForAutoPlay(buildBaseStreamOptions(enriched))
+                val best = inlineOptions.firstOrNull()
+                if (best != null) {
+                    playStreamOption(
+                        item = enriched,
+                        option = best,
+                        forceExternal = forceExternal,
+                        startPositionMs = startPositionMs,
+                        fallbackStreams = inlineOptions.drop(1)
+                    )
+                    return@launch
+                }
+            }
+
+            _statusMessage.value = "Finding best stream for '${enriched.title}'…"
+            val activeAddons = _stremioAddons.value
+            val meta = if (activeAddons.any { it.supportsResource("meta") }) {
+                stremioService.fetchMeta(activeAddons, enriched).getOrNull()
+            } else null
+
+            val effectiveItem = if (meta != null && meta.id.startsWith("tt", true) && !enriched.imdbId.startsWith("tt", true)) {
+                enriched.copy(imdbId = meta.id)
+            } else enriched
+
+            val initialVideo = meta?.videos?.firstOrNull { (it.season ?: 1) > 0 } ?: meta?.videos?.firstOrNull()
+            val resolution = stremioService.fetchStreamsDetailed(activeAddons, effectiveItem, initialVideo?.id)
+            val subs = runCatching {
+                stremioService.fetchSubtitlesForMedia(activeAddons, effectiveItem, initialVideo?.id)
+            }.getOrDefault(emptyList())
+
+            val candidates = rankStreamsForAutoPlay(
+                (buildBaseStreamOptions(effectiveItem, initialVideo?.streams.orEmpty()) + resolution.streams)
+                    .distinctBy { it.id }
+            )
+            val best = candidates.firstOrNull()
+            if (best != null) {
+                if (subs.isNotEmpty()) {
+                    _detailSubtitles.value = (_detailSubtitles.value + subs).distinctBy { it.url }
+                }
+                if (initialVideo != null && _selectedEpisodeId.value == null) {
+                    _selectedEpisodeId.value = initialVideo.id
+                }
+                playStreamOption(
+                    item = effectiveItem,
+                    option = best,
+                    forceExternal = forceExternal,
+                    startPositionMs = startPositionMs,
+                    fallbackStreams = candidates.drop(1)
+                )
+            } else {
+                openDetail(effectiveItem)
+                _statusMessage.value = "No streams found for '${enriched.title}'. Import a streaming addon in Addons or pick another source."
+            }
+        }
+    }
+
+    fun tryNextPlaybackSource() {
+        val current = _playbackRequest.value ?: return
+        val nextOption = current.fallbackStreams.firstOrNull() ?: run {
+            _statusMessage.value = "No alternate stream sources remaining"
+            return
+        }
+        val baseItem = current.sourceItem ?: MediaItemUi(
+            id = current.mediaId,
+            title = current.title.substringBefore(" (S"),
+            subtitle = current.subtitle,
+            description = "",
+            category = current.category,
+            posterUrl = current.posterUrl,
+            imdbId = current.imdbId,
+            stremioType = current.stremioType,
+            stremioAddonUrl = current.stremioAddonUrl
+        )
+        torrentEngine.stopSession()
+        _statusMessage.value = "Switching to ${nextOption.addonName.ifBlank { "next source" }}: ${nextOption.title}"
+        playStreamOption(
+            item = baseItem,
+            option = nextOption,
+            forceExternal = false,
+            startPositionMs = current.initialPositionMs,
+            fallbackStreams = current.fallbackStreams.drop(1)
+        )
     }
 
     fun closeDetail() {
@@ -1087,7 +1267,9 @@ class VyseViewModel(
                     preferredFileIdx = item.fileIdx,
                     extraTrackers = item.trackers,
                     subtitles = item.subtitles,
-                    forceExternal = forceExternal
+                    forceExternal = forceExternal,
+                    mediaId = item.id,
+                    sourceItem = item
                 )
             }
             StreamKind.HTML_PAGE -> {
@@ -1120,11 +1302,7 @@ class VyseViewModel(
             StreamKind.DIRECT_VIDEO -> {
                 val targetStream = item.streamUrl
                 if (targetStream.isBlank()) {
-                    if (item.imdbId.isNotBlank() || _stremioAddons.value.any { it.supportsResource("stream") }) {
-                        openDetail(item)
-                    } else {
-                        _statusMessage.value = "Select a Stremio stream or import a Stremio stream addon in Addons"
-                    }
+                    watchNowAutoPlay(item, startPositionMs, forceExternal)
                     return
                 }
                 if (forceExternal || _settings.value.preferExternalPlayer) {
@@ -1153,7 +1331,13 @@ class VyseViewModel(
         }
     }
 
-    fun playStreamOption(item: MediaItemUi, option: StreamOption, forceExternal: Boolean = false) {
+    fun playStreamOption(
+        item: MediaItemUi,
+        option: StreamOption,
+        forceExternal: Boolean = false,
+        startPositionMs: Long = 0L,
+        fallbackStreams: List<StreamOption>? = null
+    ) {
         saveMediaLookupHint(item)
         val mergedSubtitles = (option.subtitles + _detailSubtitles.value).distinctBy { it.url }
         val activeEpId = _selectedEpisodeId.value.orEmpty()
@@ -1168,6 +1352,11 @@ class VyseViewModel(
         val currentIdx = if (activeEpId.isNotBlank()) metaVideos.indexOfFirst { it.id == activeEpId } else -1
         val nextEp = if (currentIdx >= 0 && currentIdx + 1 < metaVideos.size) metaVideos[currentIdx + 1] else null
 
+        val computedFallbacks = fallbackStreams ?: run {
+            val loaded = (_detailStreamsState.value as? UiState.Success)?.data.orEmpty()
+            rankStreamsForAutoPlay(loaded.filter { it.id != option.id })
+        }
+
         when (option.kind) {
             StreamKind.TORRENT -> {
                 val target = option.url.ifBlank {
@@ -1180,7 +1369,12 @@ class VyseViewModel(
                     preferredFileIdx = option.fileIdx,
                     extraTrackers = option.trackers,
                     subtitles = mergedSubtitles,
-                    forceExternal = forceExternal || _settings.value.preferExternalPlayer
+                    forceExternal = forceExternal || _settings.value.preferExternalPlayer,
+                    mediaId = item.id,
+                    episodeId = activeEpId,
+                    nextEpisode = nextEp,
+                    sourceItem = item,
+                    fallbackStreams = computedFallbacks
                 )
             }
             StreamKind.HTML_PAGE -> {
@@ -1197,6 +1391,7 @@ class VyseViewModel(
                     posterUrl = item.posterUrl,
                     category = MediaCategory.HTML_STREAM,
                     streamKind = StreamKind.HTML_PAGE,
+                    initialPositionMs = startPositionMs,
                     httpHeaders = option.requestHeaders,
                     subtitles = mergedSubtitles,
                     imdbId = item.imdbId,
@@ -1204,7 +1399,8 @@ class VyseViewModel(
                     stremioAddonUrl = item.stremioAddonUrl,
                     episodeId = activeEpId,
                     nextEpisode = nextEp,
-                    sourceItem = item
+                    sourceItem = item,
+                    fallbackStreams = computedFallbacks
                 )
             }
             StreamKind.DIRECT_VIDEO -> {
@@ -1227,6 +1423,7 @@ class VyseViewModel(
                     category = item.category,
                     streamKind = StreamKind.DIRECT_VIDEO,
                     isLive = item.isLive,
+                    initialPositionMs = startPositionMs,
                     httpHeaders = option.requestHeaders,
                     subtitles = mergedSubtitles,
                     imdbId = item.imdbId,
@@ -1234,7 +1431,8 @@ class VyseViewModel(
                     stremioAddonUrl = item.stremioAddonUrl,
                     episodeId = activeEpId,
                     nextEpisode = nextEp,
-                    sourceItem = item
+                    sourceItem = item,
+                    fallbackStreams = computedFallbacks
                 )
             }
         }
@@ -1267,7 +1465,12 @@ class VyseViewModel(
         preferredFileIdx: Int? = null,
         extraTrackers: List<String> = emptyList(),
         subtitles: List<StremioSubtitleTrack> = emptyList(),
-        forceExternal: Boolean = false
+        forceExternal: Boolean = false,
+        mediaId: String = "",
+        episodeId: String = "",
+        nextEpisode: StremioVideoItem? = null,
+        sourceItem: MediaItemUi? = null,
+        fallbackStreams: List<StreamOption> = emptyList()
     ) {
         viewModelScope.launch {
             if (!forceExternal) {
@@ -1285,15 +1488,22 @@ class VyseViewModel(
                     launchExternalPlayer(title.ifBlank { "Torrent Stream" }, localStreamUrl, "video/*")
                 } else {
                     _playbackRequest.value = PlaybackRequest(
-                        mediaId = "torrent_${magnetOrUrl.hashCode().toUInt()}",
+                        mediaId = mediaId.ifBlank { "torrent_${magnetOrUrl.hashCode().toUInt()}" },
                         title = title.ifBlank { "Torrent Stream" },
                         subtitle = "BitTorrent Streaming",
                         streamUrl = localStreamUrl,
                         posterUrl = posterUrl,
-                        category = MediaCategory.TORRENT,
+                        category = sourceItem?.category ?: MediaCategory.TORRENT,
                         streamKind = StreamKind.TORRENT,
                         isLive = false,
-                        subtitles = subtitles
+                        subtitles = subtitles,
+                        imdbId = sourceItem?.imdbId.orEmpty(),
+                        stremioType = sourceItem?.stremioType ?: "movie",
+                        stremioAddonUrl = sourceItem?.stremioAddonUrl.orEmpty(),
+                        episodeId = episodeId,
+                        nextEpisode = nextEpisode,
+                        sourceItem = sourceItem,
+                        fallbackStreams = fallbackStreams
                     )
                 }
             }.onFailure { err ->
